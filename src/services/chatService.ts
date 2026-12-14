@@ -21,7 +21,7 @@ import {
   uploadBytesResumable,
   getDownloadURL,
 } from 'firebase/storage';
-import { db, storage } from '../lib/firebase';
+import { db, storage, waitForAuthReady } from '../lib/firebase';
 import { Message, Attachment, User, AppNotification } from '../types';
 
 class ChatService {
@@ -31,6 +31,9 @@ class ChatService {
   async ensureChatRoomExists(chatRoomId: string, familyId: string, familyName: string, userId: string): Promise<void> {
     if (!chatRoomId || !familyId) return;
     try {
+      const fbUser = await waitForAuthReady();
+      const uid = fbUser?.uid || userId;
+      if (!uid) return;
       const roomRef = doc(db, 'chatRooms', chatRoomId);
       const snap = await getDoc(roomRef);
       if (!snap.exists()) {
@@ -39,7 +42,7 @@ class ChatService {
           familyId,
           type: 'family',
           name: `${familyName} Chat`,
-          createdBy: userId,
+          createdBy: uid,
           createdAt: new Date().toISOString(),
           isGeneral: true,
         });
@@ -126,6 +129,8 @@ class ChatService {
     attachments?: Attachment[];
     type?: 'text' | 'image' | 'file' | 'system';
   }): Promise<string> {
+    const fbUser = await waitForAuthReady();
+    const senderId = fbUser?.uid || params.sender.id;
     const messagesCol = collection(db, 'chatRooms', params.chatRoomId, 'messages');
     const newDocRef = doc(messagesCol);
     const messageId = newDocRef.id;
@@ -152,7 +157,7 @@ class ChatService {
       id: messageId,
       chatRoomId: params.chatRoomId,
       familyId: params.familyId,
-      senderId: params.sender.id,
+      senderId,
       senderName: params.sender.name,
       senderPhoto: params.sender.avatar || params.sender.profileImage || null,
       text: params.text.trim(),
@@ -313,15 +318,21 @@ class ChatService {
     } catch {}
 
     const docRef = doc(db, 'chatReadStates', `${chatRoomId}_${userId}`);
-    return onSnapshot(docRef, (snap) => {
-      if (snap.exists() && snap.data().clearedAt) {
-        const remoteCleared = snap.data().clearedAt as string;
-        try {
-          localStorage.setItem(`familyhub_chat_cleared_${chatRoomId}_${userId}`, remoteCleared);
-        } catch {}
-        callback(remoteCleared);
+    return onSnapshot(
+      docRef,
+      (snap) => {
+        if (snap.exists() && snap.data().clearedAt) {
+          const remoteCleared = snap.data().clearedAt as string;
+          try {
+            localStorage.setItem(`familyhub_chat_cleared_${chatRoomId}_${userId}`, remoteCleared);
+          } catch {}
+          callback(remoteCleared);
+        }
+      },
+      (err) => {
+        console.warn('Cleared-at listener notice:', err);
       }
-    });
+    );
   }
 
   /**
@@ -611,38 +622,45 @@ class ChatService {
 
     const typingCol = collection(db, 'chatRooms', chatRoomId, 'typing');
 
-    return onSnapshot(typingCol, (snapshot) => {
-      const activeIds: string[] = [];
-      const typers: string[] = [];
-      const now = Date.now();
+    return onSnapshot(
+      typingCol,
+      (snapshot) => {
+        const activeIds: string[] = [];
+        const typers: string[] = [];
+        const now = Date.now();
 
-      snapshot.forEach((d) => {
-        const data = d.data();
-        if (data.userId && data.userId !== currentUserId) {
-          let isFresh = false;
-          // Must explicitly be in chat or actively typing
-          if (data.inChat === true || data.isTyping === true) {
-            if (data.updatedAt instanceof Timestamp) {
-              isFresh = now - data.updatedAt.toMillis() < 40000;
-            } else if (typeof data.updatedAt === 'string') {
-              const ms = new Date(data.updatedAt).getTime();
-              isFresh = !isNaN(ms) && (now - ms) < 40000;
-            } else if (data.updatedAt && typeof data.updatedAt.toMillis === 'function') {
-              isFresh = now - data.updatedAt.toMillis() < 40000;
+        snapshot.forEach((d) => {
+          const data = d.data();
+          if (data.userId && data.userId !== currentUserId) {
+            let isFresh = false;
+            // Must explicitly be in chat or actively typing
+            if (data.inChat === true || data.isTyping === true) {
+              if (data.updatedAt instanceof Timestamp) {
+                isFresh = now - data.updatedAt.toMillis() < 40000;
+              } else if (typeof data.updatedAt === 'string') {
+                const ms = new Date(data.updatedAt).getTime();
+                isFresh = !isNaN(ms) && (now - ms) < 40000;
+              } else if (data.updatedAt && typeof data.updatedAt.toMillis === 'function') {
+                isFresh = now - data.updatedAt.toMillis() < 40000;
+              }
+            }
+
+            if (isFresh) {
+              activeIds.push(data.userId);
+              if (data.isTyping && data.userName) {
+                typers.push(data.userName);
+              }
             }
           }
+        });
 
-          if (isFresh) {
-            activeIds.push(data.userId);
-            if (data.isTyping && data.userName) {
-              typers.push(data.userName);
-            }
-          }
-        }
-      });
-
-      callback(activeIds, typers);
-    });
+        callback(activeIds, typers);
+      },
+      (err) => {
+        console.warn('Presence listener notice:', err);
+        callback([], []);
+      }
+    );
   }
 
   /**

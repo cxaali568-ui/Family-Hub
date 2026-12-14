@@ -3,7 +3,7 @@ import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { User, Family, FamilyMember } from '../../types';
-import { collection, addDoc, doc, setDoc, query, where, getDocs } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { familyService } from '../../services/familyService';
 import { HelpCircle, Send, CheckCircle2, AlertCircle, Shield, RefreshCw } from 'lucide-react';
@@ -70,15 +70,11 @@ export const ForgotCodeModal: React.FC<ForgotCodeModalProps> = ({
 
       if (adminEmail.trim()) {
         try {
-          const qUsers = query(collection(db, 'users'), where('email', '==', adminEmail.trim().toLowerCase()));
-          const userSnap = await getDocs(qUsers);
-          if (!userSnap.empty) {
-            matchedAdminId = userSnap.docs[0].id;
-            // Lookup families created by this admin
-            const qFam = query(collection(db, 'families'), where('createdBy', '==', matchedAdminId));
-            const famSnap = await getDocs(qFam);
-            if (!famSnap.empty) {
-              matchedFamilyId = famSnap.docs[0].id;
+          const emailKey = adminEmail.trim().toLowerCase();
+          if (emailKey && !emailKey.includes('/')) {
+            const lookupSnap = await getDoc(doc(db, 'userLookupByEmail', emailKey));
+            if (lookupSnap.exists()) {
+              matchedAdminId = lookupSnap.data()?.uid || null;
             }
           }
         } catch {

@@ -511,56 +511,116 @@
     },
     "PersonalChat": {
       "title": "PersonalChat",
-      "description": "Private 1:1 conversation between two family members",
+      "description": "Private 1:1 or private group conversation between family members or external contacts",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "description": "Unique deterministic chat ID" },
-        "familyId": { "type": "string", "description": "Associated family ID" },
-        "participantIds": { "type": "array", "description": "Exactly two user IDs", "items": { "type": "string" } },
+        "id": { "type": "string", "description": "Unique chat ID", "maxLength": 160 },
+        "familyId": { "type": "string", "description": "Associated family ID or 'direct'", "maxLength": 128 },
+        "isGroup": { "type": "boolean", "description": "Whether chat is a private group" },
+        "isDirectExternal": { "type": "boolean", "description": "Whether chat is an external direct contact thread" },
+        "groupName": { "type": "string", "description": "Private group display name", "maxLength": 120 },
+        "createdBy": { "type": "string", "description": "Creator user UID", "maxLength": 128 },
+        "participantIds": { "type": "array", "description": "Participant user UIDs (2..50)", "items": { "type": "string" } },
         "participantDetails": { "type": "object", "description": "Metadata for participants" },
-        "lastMessage": { "type": "string", "description": "Preview of last message" },
-        "lastMessageAt": { "type": "string", "description": "Timestamp of last message" },
+        "clearedAtByUser": { "type": "object", "description": "Per-user clear timestamp map" },
+        "chatPreferences": { "type": "object", "description": "Per-user pin/archive/mute/favourite/unread preferences" },
+        "lastMessage": { "type": "string", "description": "Preview of last message", "maxLength": 2000 },
+        "lastMessageAt": { "type": "string", "description": "Timestamp of last message", "maxLength": 64 },
+        "lastMessageSenderId": { "type": "string", "description": "Sender UID of last message", "maxLength": 128 },
+        "lastMessageType": { "type": "string", "description": "Type of last message", "enum": ["text", "image", "voice", "file"] },
         "unreadCounts": { "type": "object", "description": "Unread count per user" },
-        "createdAt": { "type": "string", "description": "Creation timestamp" }
+        "createdAt": { "type": "string", "description": "Creation timestamp", "maxLength": 64 },
+        "updatedAt": { "type": "string", "description": "Last update timestamp", "maxLength": 64 }
       },
       "required": ["id", "familyId", "participantIds", "createdAt"]
     },
     "PersonalMessage": {
       "title": "PersonalMessage",
-      "description": "Private message between two family members",
+      "description": "Private message in a personal 1:1 or private group chat",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "description": "Message ID" },
-        "chatId": { "type": "string", "description": "Personal chat ID" },
-        "familyId": { "type": "string", "description": "Family ID" },
-        "senderId": { "type": "string", "description": "Sender User ID" },
-        "senderName": { "type": "string", "description": "Sender display name" },
-        "recipientId": { "type": "string", "description": "Recipient User ID" },
-        "text": { "type": "string", "description": "Message text content" },
+        "id": { "type": "string", "description": "Message ID", "maxLength": 128 },
+        "chatId": { "type": "string", "description": "Personal chat ID", "maxLength": 160 },
+        "familyId": { "type": "string", "description": "Family ID or 'direct'", "maxLength": 128 },
+        "participantIds": { "type": "array", "description": "Chat participant UIDs", "items": { "type": "string" } },
+        "senderId": { "type": "string", "description": "Sender User ID", "maxLength": 128 },
+        "senderName": { "type": "string", "description": "Sender display name", "maxLength": 120 },
+        "senderAvatar": { "type": "string", "description": "Sender avatar URL", "maxLength": 2048 },
+        "recipientId": { "type": "string", "description": "Recipient User ID or 'group'", "maxLength": 128 },
+        "text": { "type": "string", "description": "Message text content", "maxLength": 10000 },
         "type": { "type": "string", "description": "Type of message", "enum": ["text", "image", "voice", "file"] },
-        "createdAt": { "type": "string", "description": "Timestamp of message" },
+        "attachments": { "type": "array", "description": "File/image/voice/sticker attachments" },
+        "createdAt": { "type": "string", "description": "Timestamp of message", "maxLength": 64 },
+        "editedAt": { "type": "string", "description": "Edit timestamp", "maxLength": 64 },
+        "deletedAt": { "type": "string", "description": "Delete-for-everyone timestamp", "maxLength": 64 },
+        "deletedFor": { "type": "array", "description": "UIDs who deleted message for themselves", "items": { "type": "string" } },
+        "readAt": { "type": "string", "description": "Read timestamp", "maxLength": 64 },
+        "readBy": { "type": "array", "description": "UIDs who read the message", "items": { "type": "string" } },
         "status": { "type": "string", "description": "Message status", "enum": ["sent", "delivered", "read"] }
       },
       "required": ["id", "chatId", "familyId", "senderId", "recipientId", "createdAt"]
+    },
+    "PersonalTypingState": {
+      "title": "PersonalTypingState",
+      "description": "Real-time typing & in-chat presence state inside a personal chat",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "User UID", "maxLength": 128 },
+        "userName": { "type": "string", "description": "Display name", "maxLength": 120 },
+        "isTyping": { "type": "boolean", "description": "Typing status" },
+        "inChat": { "type": "boolean", "description": "Active in-chat presence" },
+        "updatedAt": { "type": "string", "description": "Update timestamp" }
+      }
     },
     "CallSession": {
       "title": "CallSession",
       "description": "Real-time WebRTC audio/video call signaling and live reactions/captions session",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "description": "Unique call session ID" },
-        "familyId": { "type": "string", "description": "Associated family ID" },
-        "chatId": { "type": "string", "description": "Associated chat ID" },
-        "chatName": { "type": "string", "description": "Conversation title" },
+        "id": { "type": "string", "description": "Unique call session ID", "maxLength": 128 },
+        "familyId": { "type": "string", "description": "Associated family ID or 'direct'", "maxLength": 128 },
+        "chatId": { "type": "string", "description": "Associated chat ID", "maxLength": 160 },
+        "chatName": { "type": "string", "description": "Conversation title", "maxLength": 120 },
         "isGroup": { "type": "boolean", "description": "Whether call is a group call" },
         "type": { "type": "string", "description": "Call media type", "enum": ["audio", "video"] },
-        "callerId": { "type": "string", "description": "Caller user UID" },
-        "callerName": { "type": "string", "description": "Caller display name" },
+        "callerId": { "type": "string", "description": "Caller user UID", "maxLength": 128 },
+        "callerName": { "type": "string", "description": "Caller display name", "maxLength": 120 },
+        "callerAvatar": { "type": "string", "description": "Caller avatar URL", "maxLength": 2048 },
+        "calleeIds": { "type": "array", "description": "Invited callee UIDs (1..50)", "items": { "type": "string" } },
+        "activeParticipantIds": { "type": "array", "description": "Currently joined participant UIDs", "items": { "type": "string" } },
+        "participantDetails": { "type": "object", "description": "Participant media & profile map" },
         "status": { "type": "string", "description": "Call status", "enum": ["ringing", "active", "ended", "declined", "missed"] },
-        "createdAt": { "type": "string", "description": "Creation ISO timestamp" },
-        "updatedAt": { "type": "string", "description": "Last update ISO timestamp" }
+        "offer": { "type": "object", "description": "WebRTC SDP offer" },
+        "answer": { "type": "object", "description": "WebRTC SDP answer" },
+        "latestReaction": { "type": "object", "description": "Latest live call reaction" },
+        "latestCaption": { "type": "object", "description": "Latest live call caption" },
+        "createdAt": { "type": "string", "description": "Creation ISO timestamp", "maxLength": 64 },
+        "startedAt": { "type": "string", "description": "Call answered ISO timestamp", "maxLength": 64 },
+        "endedAt": { "type": "string", "description": "Call ended ISO timestamp", "maxLength": 64 },
+        "updatedAt": { "type": "string", "description": "Last update ISO timestamp", "maxLength": 64 }
       },
-      "required": ["id", "familyId", "chatId", "type", "callerId", "status", "createdAt"]
+      "required": ["id", "familyId", "chatId", "chatName", "isGroup", "type", "callerId", "calleeIds", "activeParticipantIds", "status", "createdAt", "updatedAt"]
+    },
+    "CallCandidate": {
+      "title": "CallCandidate",
+      "description": "WebRTC ICE candidate signaling document",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "description": "Sender user UID", "maxLength": 128 },
+        "candidate": { "type": "object", "description": "Serialized RTCIceCandidateInit payload" },
+        "createdAt": { "type": "number", "description": "Epoch ms timestamp" }
+      },
+      "required": ["senderId", "candidate", "createdAt"]
+    },
+    "CallPeerSignal": {
+      "title": "CallPeerSignal",
+      "description": "Pairwise mesh WebRTC SDP offer/answer for group calls",
+      "type": "object",
+      "properties": {
+        "offer": { "type": "object", "description": "WebRTC SDP offer" },
+        "answer": { "type": "object", "description": "WebRTC SDP answer" },
+        "updatedAt": { "type": "number", "description": "Epoch ms timestamp" }
+      }
     }
   },
   "firestore": {
@@ -686,15 +746,31 @@
     },
     "/personalChats/{chatId}": {
       "schema": "PersonalChat",
-      "description": "Private 1:1 chat between two family members"
+      "description": "Private 1:1 or group chat between authorized participants"
     },
     "/personalChats/{chatId}/messages/{messageId}": {
       "schema": "PersonalMessage",
-      "description": "Real-time messages in private 1:1 chat"
+      "description": "Real-time messages in private chat"
+    },
+    "/personalChats/{chatId}/typing/{userId}": {
+      "schema": "PersonalTypingState",
+      "description": "Real-time typing & presence in personal chat"
     },
     "/calls/{callId}": {
       "schema": "CallSession",
       "description": "Real-time audio/video WebRTC call signaling"
+    },
+    "/calls/{callId}/candidates/{candidateId}": {
+      "schema": "CallCandidate",
+      "description": "1:1 call WebRTC ICE candidates"
+    },
+    "/calls/{callId}/peers/{peerId}": {
+      "schema": "CallPeerSignal",
+      "description": "Pairwise mesh SDP offers/answers for group calls"
+    },
+    "/calls/{callId}/peers/{peerId}/candidates/{candidateId}": {
+      "schema": "CallCandidate",
+      "description": "Pairwise mesh ICE candidates for group calls"
     }
   }
 }

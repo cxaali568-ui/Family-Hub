@@ -5,6 +5,7 @@ import { authService } from '../services/authService';
 interface AuthContextType {
   user: User | null;
   isAuthenticated: boolean;
+  authReady: boolean;
   loading: boolean;
   login: (email: string, password: string) => Promise<User>;
   register: (params: {
@@ -56,6 +57,7 @@ const writeCachedUser = (u: User | null) => {
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(() => readCachedUser());
   const [loading, setLoading] = useState<boolean>(() => !readCachedUser());
+  const [authReady, setAuthReady] = useState<boolean>(false);
 
   useEffect(() => {
     // Real-time Firebase Authentication listener verifies session in background
@@ -67,6 +69,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Real security/sign-out event: no active Firebase session
         writeCachedUser(null);
         setUser(null);
+      }
+      if (!authLoading) {
+        setAuthReady(true);
       }
       setLoading(authLoading);
     });
@@ -80,6 +85,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const u = await authService.login(email, password);
       writeCachedUser(u);
       setUser(u);
+      setAuthReady(true);
       return u;
     } finally {
       setLoading(false);
@@ -98,6 +104,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const u = await authService.register(params);
       writeCachedUser(u);
       setUser(u);
+      setAuthReady(true);
       return u;
     } finally {
       setLoading(false);
@@ -143,6 +150,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         user,
         isAuthenticated: !!user,
+        authReady,
         loading,
         login,
         register,

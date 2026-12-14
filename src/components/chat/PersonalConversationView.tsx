@@ -13,7 +13,13 @@ import { StickerBubbleCard } from './StickerBubbleCard';
 import { StickerEmojiTray } from './StickerEmojiTray';
 import { AIChatMagicPopover } from './AIChatMagicPopover';
 import { CameraShareModal } from './CameraShareModal';
+import {
+  ContactProfileInfoModal,
+  ContactProfileTarget,
+  GroupProfileTarget,
+} from './ContactProfileInfoModal';
 import { aiService } from '../../services/aiService';
+import { auth } from '../../lib/firebase';
 import {
   ArrowLeft,
   MoreVertical,
@@ -40,6 +46,7 @@ import {
   Volume2,
   Video,
   Phone,
+  Info,
 } from 'lucide-react';
 
 interface PersonalConversationViewProps {
@@ -153,7 +160,8 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   onRenameGroup,
   hideBackOnDesktop = false,
 }) => {
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
+  const myUid = auth.currentUser?.uid || user?.id || '';
   const { showError, showSuccess } = useToast();
   const { startCall } = useCall();
 
@@ -165,6 +173,10 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   const [isOtherTyping, setIsOtherTyping] = useState(false);
   const [isOtherOnline, setIsOtherOnline] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [showProfileInfoModal, setShowProfileInfoModal] = useState(false);
+  const [contactAliases, setContactAliases] = useState<Record<string, string>>(() =>
+    myUid ? personalChatService.getContactAliases(myUid) : {}
+  );
 
   // Clear / Delete Chat / Rename Group Modals
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -182,7 +194,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   const [confirmDeleteMsgId, setConfirmDeleteMsgId] = useState<string | null>(null);
   const [deletedForMeIds, setDeletedForMeIds] = useState<string[]>([]);
   const [localClearedAt, setLocalClearedAt] = useState<string | null>(() =>
-    user?.id ? personalChatService.getLocalClearedAt(chat.id, user.id) : null
+    myUid ? personalChatService.getLocalClearedAt(chat.id, myUid) : null
   );
 
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null);
@@ -227,6 +239,11 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   useBackButtonClose(showAIMagic, () => setShowAIMagic(false), 'personal-ai');
   useBackButtonClose(moreMenuOpen, () => setMoreMenuOpen(false), 'personal-more');
   useBackButtonClose(
+    showProfileInfoModal,
+    () => setShowProfileInfoModal(false),
+    'personal-profile-info'
+  );
+  useBackButtonClose(
     Boolean(activeActionMsgId),
     () => {
       setConfirmDeleteMsgId(null);
@@ -243,28 +260,63 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     'personal-msg-edit'
   );
 
+  useEffect(() => {
+    if (!myUid) return;
+    setContactAliases(personalChatService.getContactAliases(myUid));
+    if (authReady) {
+      personalChatService.loadContactAliases(myUid).then(setContactAliases);
+    }
+    const handleAliasUpdate = () => {
+      setContactAliases(personalChatService.getContactAliases(myUid));
+    };
+    window.addEventListener('familyhub:aliases-updated', handleAliasUpdate);
+    return () => window.removeEventListener('familyhub:aliases-updated', handleAliasUpdate);
+  }, [myUid, authReady]);
+
   const speechSupported =
     typeof window !== 'undefined' &&
     Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
 
   const isGroup = Boolean(chat.isGroup);
-  const otherId = isGroup ? '' : (chat.participantIds.find((id) => id !== user?.id) || '');
+  const otherId = isGroup ? '' : (chat.participantIds.find((id) => id !== myUid) || '');
   const other = otherId ? chat.participantDetails?.[otherId] : undefined;
-  const headerTitle = isGroup ? (chat.groupName || 'Private Group') : (other?.name || 'Family Member');
+  const rawHeaderTitle = isGroup ? (chat.groupName || 'Private Group') : (other?.name || 'Family Member');
+  const headerTitle = isGroup
+    ? rawHeaderTitle
+    : personalChatService.resolveContactName(contactAliases, otherId, rawHeaderTitle);
 
   const clearedAtForMe = useMemo(() => {
-    const cloudClearedAt = user?.id ? chat.clearedAtByUser?.[user.id] : undefined;
+    const cloudClearedAt = myUid ? chat.clearedAtByUser?.[myUid] : undefined;
     if (cloudClearedAt && localClearedAt) {
       return new Date(cloudClearedAt) > new Date(localClearedAt) ? cloudClearedAt : localClearedAt;
     }
     return cloudClearedAt || localClearedAt || null;
-  }, [chat.clearedAtByUser, localClearedAt, user?.id]);
+  }, [chat.clearedAtByUser, localClearedAt, myUid]);
 
   // Real-time subscription to messages and presence in this chat
   useEffect(() => {
-    if (!chat.id || !user?.id) return;
-    setLoadingMessages(true);
-    setLocalClearedAt(personalChatService.getLocalClearedAt(chat.id, user.id));
+    if (!authReady || !chat.id || !myUid || !user) return;
+    let cancelled = false;
+    const cleanupFns: Array<() => void> = [];
+
+    try {
+      const cached = localStorage.getItem(`familyhub_pchat_${chat.id}`);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setMessages(parsed);
+          setLoadingMessages(false);
+        } else {
+          setLoadingMessages(true);
+        }
+      } else {
+        setLoadingMessages(true);
+      }
+    } catch {
+      setLoadingMessages(true);
+    }
+
+    setLocalClearedAt(personalChatService.getLocalClearedAt(chat.id, myUid));
     setEditingMsgId(null);
     setEditValue('');
     setActiveActionMsgId(null);
@@ -279,73 +331,83 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     setTranslatedByMsgId({});
     setRenameText(chat.groupName || '');
 
-    personalChatService.setPersonalInChatPresence(chat.id, user, true);
+    const currentUserWithUid = { ...user, id: myUid };
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        personalChatService.setPersonalInChatPresence(chat.id, user, true);
-      } else {
-        personalChatService.setPersonalInChatPresence(chat.id, user, false);
+    const init = async () => {
+      await personalChatService.ensureParentChatDocReady(chat, currentUserWithUid);
+      if (cancelled) return;
+
+      personalChatService.setPersonalInChatPresence(chat.id, currentUserWithUid, true);
+
+      const handleVisibilityChange = () => {
+        if (document.visibilityState === 'visible' && navigator.onLine) {
+          personalChatService.setPersonalInChatPresence(chat.id, currentUserWithUid, true);
+        } else {
+          personalChatService.setPersonalInChatPresence(chat.id, currentUserWithUid, false);
+        }
+      };
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      cleanupFns.push(() =>
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      );
+
+      const presenceHeartbeat = setInterval(() => {
+        if (document.visibilityState === 'visible' && navigator.onLine) {
+          personalChatService.setPersonalInChatPresence(chat.id, currentUserWithUid, true);
+        }
+      }, 25000);
+      cleanupFns.push(() => clearInterval(presenceHeartbeat));
+
+      // Mark as read immediately upon opening
+      personalChatService.markChatAsRead(chat.id, myUid);
+
+      const unsubMessages = personalChatService.subscribePersonalMessages(
+        chat.id,
+        messageLimit,
+        (liveMessages) => {
+          setMessages(liveMessages);
+          setLoadingMessages(false);
+          personalChatService.markChatAsRead(chat.id, myUid);
+          setTimeout(() => {
+            messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          }, 60);
+        },
+        (err) => {
+          console.warn('Personal chat subscription error:', err);
+          setLoadingMessages(false);
+        }
+      );
+      cleanupFns.push(unsubMessages);
+
+      if (!isGroup && otherId) {
+        const unsubPresence = personalChatService.subscribePersonalPresence(
+          chat.id,
+          otherId,
+          (isOnline) => setIsOtherOnline(isOnline)
+        );
+        const unsubTyping = personalChatService.subscribePersonalTyping(
+          chat.id,
+          otherId,
+          (isTyping) => setIsOtherTyping(isTyping)
+        );
+        cleanupFns.push(unsubPresence, unsubTyping);
       }
     };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const presenceHeartbeat = setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        personalChatService.setPersonalInChatPresence(chat.id, user, true);
-      }
-    }, 25000);
-
-    // Mark as read immediately upon opening
-    personalChatService.markChatAsRead(chat.id, user.id);
-
-    const unsubMessages = personalChatService.subscribePersonalMessages(
-      chat.id,
-      messageLimit,
-      (liveMessages) => {
-        setMessages(liveMessages);
-        setLoadingMessages(false);
-        personalChatService.markChatAsRead(chat.id, user.id);
-        setTimeout(() => {
-          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-        }, 60);
-      },
-      (err) => {
-        console.warn('Personal chat subscription error:', err);
-        setLoadingMessages(false);
-      }
-    );
-
-    let unsubPresence = () => {};
-    let unsubTyping = () => {};
-    if (!isGroup && otherId) {
-      unsubPresence = personalChatService.subscribePersonalPresence(
-        chat.id,
-        otherId,
-        (isOnline) => setIsOtherOnline(isOnline)
-      );
-      unsubTyping = personalChatService.subscribePersonalTyping(
-        chat.id,
-        otherId,
-        (isTyping) => setIsOtherTyping(isTyping)
-      );
-    }
+    init();
 
     return () => {
-      clearInterval(presenceHeartbeat);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      cancelled = true;
+      cleanupFns.forEach((fn) => fn());
       if (user) {
-        personalChatService.setPersonalInChatPresence(chat.id, user, false);
-        personalChatService.setPersonalTyping(chat.id, user, false);
+        personalChatService.setPersonalInChatPresence(chat.id, currentUserWithUid, false);
+        personalChatService.setPersonalTyping(chat.id, currentUserWithUid, false);
       }
-      unsubMessages();
-      unsubPresence();
-      unsubTyping();
       if (audioStreamRef.current) {
         audioStreamRef.current.getTracks().forEach((track) => track.stop());
       }
     };
-  }, [chat.id, user?.id, otherId, isGroup, messageLimit]);
+  }, [authReady, chat.id, myUid, otherId, isGroup, messageLimit]);
 
   // Close menus on outside click
   useEffect(() => {
@@ -367,14 +429,14 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     let list = messages.filter(
       (m) =>
         !deletedForMeIds.includes(m.id) &&
-        !(user?.id && m.deletedFor?.includes(user.id))
+        !(myUid && m.deletedFor?.includes(myUid))
     );
     if (clearedAtForMe) {
       const clearMs = new Date(clearedAtForMe).getTime();
       list = list.filter((m) => new Date(m.createdAt).getTime() > clearMs);
     }
     return list;
-  }, [messages, deletedForMeIds, user?.id, clearedAtForMe]);
+  }, [messages, deletedForMeIds, myUid, clearedAtForMe]);
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setText(e.target.value);
@@ -418,7 +480,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
       id: tempId,
       chatId: chat.id,
       familyId: chat.familyId,
-      senderId: user.id,
+      senderId: myUid,
       senderName: user.name || user.fullName || 'You',
       senderAvatar: user.avatar || user.profileImage || '',
       recipientId: recipientTarget.id,
@@ -426,7 +488,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
       type: msgType,
       attachments: attachmentsToSend || [],
       createdAt: new Date().toISOString(),
-      readBy: [user.id],
+      readBy: [myUid],
       status: 'sent',
     };
 
@@ -594,7 +656,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
 
   // Per-message Edit / Copy / Delete handlers
   const handleSaveEdit = async (messageId: string) => {
-    if (!editValue.trim() || !user) return;
+    if (!editValue.trim() || !myUid) return;
     const trimmed = editValue.trim();
     setMessages((prev) =>
       prev.map((m) =>
@@ -604,18 +666,18 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     setEditingMsgId(null);
     setEditValue('');
     try {
-      await personalChatService.editPersonalMessage(chat.id, messageId, trimmed, user.id);
+      await personalChatService.editPersonalMessage(chat.id, messageId, trimmed, myUid);
     } catch (err: any) {
       showError(err?.message || 'Could not save edit.');
     }
   };
 
   const handleDeleteMessageForMe = async (messageId: string) => {
-    if (!user) return;
+    if (!myUid) return;
     setDeletedForMeIds((prev) => [...prev, messageId]);
     setConfirmDeleteMsgId(null);
     setActiveActionMsgId(null);
-    await personalChatService.deletePersonalMessageForMe(chat.id, messageId, user.id);
+    await personalChatService.deletePersonalMessageForMe(chat.id, messageId, myUid);
   };
 
   const handleDeleteMessageForEveryone = async (messageId: string) => {
@@ -759,10 +821,10 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   };
 
   const handleClearForMe = async () => {
-    if (!user) return;
+    if (!myUid) return;
     setClearing(true);
     try {
-      const now = await personalChatService.clearPersonalChatForMe(chat.id, user.id);
+      const now = await personalChatService.clearPersonalChatForMe(chat.id, myUid);
       setLocalClearedAt(now);
       setShowClearConfirm(false);
       setMoreMenuOpen(false);
@@ -775,10 +837,10 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   };
 
   const handleClearForEveryone = async () => {
-    if (!user) return;
+    if (!myUid) return;
     setClearing(true);
     try {
-      await personalChatService.clearPersonalChatMessages(chat.id, user.id);
+      await personalChatService.clearPersonalChatMessages(chat.id, myUid);
       setMessages([]);
       setShowClearConfirm(false);
       setMoreMenuOpen(false);
@@ -820,16 +882,18 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   };
 
   const handleStartCall = (callType: 'audio' | 'video') => {
-    if (!user) return;
-    const calleeIds = chat.participantIds.filter((id) => id !== user.id);
+    if (!user || !myUid) return;
+    const calleeIds = Array.from(
+      new Set(chat.participantIds.filter((id) => Boolean(id) && id !== myUid))
+    );
     if (calleeIds.length === 0) {
       showError('No other participant in this chat to call.');
       return;
     }
 
     const participantDetails: Record<string, CallParticipantInfo> = {
-      [user.id]: {
-        id: user.id,
+      [myUid]: {
+        id: myUid,
         name: user.name || user.fullName || 'You',
         avatar: user.avatar || user.profileImage || '',
       },
@@ -837,7 +901,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     Object.entries(chat.participantDetails || {}).forEach(([pid, info]) => {
       participantDetails[pid] = {
         id: pid,
-        name: info?.name || 'Member',
+        name: personalChatService.resolveContactName(contactAliases, pid, info?.name || 'Member'),
         avatar: info?.avatar || '',
       };
     });
@@ -867,7 +931,12 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
             <ArrowLeft className="w-5 h-5" />
           </button>
 
-          <div className="flex items-center gap-2.5 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowProfileInfoModal(true)}
+            className="flex items-center gap-2.5 overflow-hidden text-left cursor-pointer hover:opacity-85 active:scale-[0.99] transition-all"
+            title={isGroup ? 'View group info & participants' : 'View contact info & edit name'}
+          >
             <div className="relative shrink-0">
               {isGroup ? (
                 <div className="w-10 h-10 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-600 dark:text-indigo-300 flex items-center justify-center ring-2 ring-indigo-500/20">
@@ -898,20 +967,20 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 truncate">
                 {isGroup ? (
-                  <span>{chat.participantIds.length} members</span>
+                  <span>tap for info • {chat.participantIds.length} members</span>
                 ) : isOtherTyping ? (
                   <strong className="text-indigo-600 dark:text-indigo-400 font-bold">typing...</strong>
                 ) : isOtherOnline ? (
                   <span className="text-emerald-600 dark:text-emerald-400 font-bold flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    Online
+                    Online • tap for info
                   </span>
                 ) : (
-                  <span className="text-slate-400 dark:text-slate-500">Offline</span>
+                  <span className="text-slate-400 dark:text-slate-500">tap for contact info</span>
                 )}
               </p>
             </div>
-          </div>
+          </button>
         </div>
 
         {/* Right Call & Overflow Controls */}
@@ -947,6 +1016,17 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
 
           {moreMenuOpen && (
             <div className="absolute top-12 right-0 w-52 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl py-1.5 z-40 animate-in fade-in zoom-in-95 duration-150">
+              <button
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setShowProfileInfoModal(true);
+                }}
+                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+              >
+                <Info className="w-4 h-4 text-emerald-500" />
+                <span>{isGroup ? 'Group Info' : 'Contact Info & Edit Name'}</span>
+              </button>
+
               {isGroup && onRenameGroup && (
                 <button
                   onClick={() => {
@@ -1015,7 +1095,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
           </div>
         ) : (
           visibleMessages.map((msg) => {
-            const isMe = msg.senderId === user?.id;
+            const isMe = msg.senderId === myUid || msg.senderId === user?.id;
             const isDeleted = Boolean(msg.deletedAt);
             const isEditing = editingMsgId === msg.id;
             const isActionOpen = activeActionMsgId === msg.id;
@@ -1061,7 +1141,11 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
                 {/* Sender name above incoming group messages */}
                 {isGroup && !isMe && (
                   <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 ml-1 mb-0.5">
-                    {msg.senderName || 'Member'}
+                    {personalChatService.resolveContactName(
+                      contactAliases,
+                      msg.senderId,
+                      msg.senderName || 'Member'
+                    )}
                   </span>
                 )}
 
@@ -1508,27 +1592,31 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
                   <Sparkles className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={isUploading}
-                  className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
-                  title="Attach photo, video or document"
-                  aria-label="Attach file"
-                >
-                  <Paperclip className="w-5 h-5 -rotate-45" />
-                </button>
+                {text.length === 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={isUploading}
+                      className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                      title="Attach photo, video or document"
+                      aria-label="Attach file"
+                    >
+                      <Paperclip className="w-5 h-5 -rotate-45" />
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowDirectCamera(true)}
-                  disabled={isUploading}
-                  className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
-                  title="Camera: Snap photo or record video"
-                  aria-label="Open camera"
-                >
-                  <Camera className="w-5 h-5" />
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowDirectCamera(true)}
+                      disabled={isUploading}
+                      className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                      title="Camera: Snap photo or record video"
+                      aria-label="Open camera"
+                    >
+                      <Camera className="w-5 h-5" />
+                    </button>
+                  </>
+                )}
               </div>
 
               {/* Outside Right Circular Green Mic / Send Button */}
@@ -1714,6 +1802,55 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
           </div>
         </form>
       </Modal>
+
+      {/* Contact / Group Profile Info & Edit Saved Display Name Modal */}
+      <ContactProfileInfoModal
+        isOpen={showProfileInfoModal}
+        onClose={() => setShowProfileInfoModal(false)}
+        currentUserId={myUid}
+        aliases={contactAliases}
+        contact={
+          !isGroup && otherId
+            ? ({
+                userId: otherId,
+                originalName: other?.name || 'Family Member',
+                avatar: other?.avatar,
+                email: other?.email,
+                role: other?.role,
+                isOnline: isOtherOnline,
+              } as ContactProfileTarget)
+            : null
+        }
+        group={
+          isGroup
+            ? ({
+                groupName: chat.groupName || 'Private Group',
+                canRename: Boolean(onRenameGroup),
+                members: chat.participantIds.map((pid) => {
+                  const info = chat.participantDetails?.[pid];
+                  return {
+                    userId: pid,
+                    originalName: info?.name || 'Member',
+                    avatar: info?.avatar,
+                    email: info?.email,
+                    role: info?.role,
+                  };
+                }),
+              } as GroupProfileTarget)
+            : null
+        }
+        onStartVoiceCall={() => handleStartCall('audio')}
+        onStartVideoCall={() => handleStartCall('video')}
+        onStartGroupCall={(type) => handleStartCall(type)}
+        onTriggerRenameGroup={
+          onRenameGroup
+            ? () => {
+                setRenameText(chat.groupName || '');
+                setShowRenameModal(true);
+              }
+            : undefined
+        }
+      />
     </div>
   );
 };

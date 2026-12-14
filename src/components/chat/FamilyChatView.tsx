@@ -7,6 +7,7 @@ import { useCall } from '../../context/CallContext';
 import { useBackButtonClose } from '../../hooks/useOverlayDismiss';
 import { chatService } from '../../services/chatService';
 import { personalChatService } from '../../services/personalChatService';
+import { auth } from '../../lib/firebase';
 import {
   Message,
   Attachment,
@@ -23,6 +24,10 @@ import { PersonalConversationView } from './PersonalConversationView';
 import { NewChatModal } from './NewChatModal';
 import { NewGroupModal } from './NewGroupModal';
 import { CameraShareModal } from './CameraShareModal';
+import {
+  ContactProfileInfoModal,
+  ContactProfileTarget,
+} from './ContactProfileInfoModal';
 import { UserProfileModal } from '../profile/UserProfileModal';
 import { Avatar } from '../ui/Avatar';
 import { EmptyState } from '../ui/EmptyState';
@@ -67,6 +72,7 @@ import {
   ExternalLink,
   BookOpen,
   Video,
+  Info,
 } from 'lucide-react';
 
 type FilterTab = 'all' | 'unread' | 'favourites' | 'groups';
@@ -118,7 +124,8 @@ function formatWhatsAppListTime(iso?: string): string {
 }
 
 export const FamilyChatView: React.FC = () => {
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
+  const myUid = auth.currentUser?.uid || user?.id || '';
   const {
     family,
     members,
@@ -151,6 +158,10 @@ export const FamilyChatView: React.FC = () => {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [showClearChatConfirmModal, setShowClearChatConfirmModal] = useState(false);
   const [clearingChat, setClearingChat] = useState(false);
+  const [contactAliases, setContactAliases] = useState<Record<string, string>>(() =>
+    myUid ? personalChatService.getContactAliases(myUid) : {}
+  );
+  const [inspectedContact, setInspectedContact] = useState<ContactProfileTarget | null>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
   // WhatsApp-style Unified Left Sidebar State
@@ -218,22 +229,58 @@ export const FamilyChatView: React.FC = () => {
     () => setShowArchivedView(false),
     'chat-archived-list'
   );
+  useBackButtonClose(
+    Boolean(inspectedContact),
+    () => setInspectedContact(null),
+    'family-contact-info'
+  );
+
+  // Coordinate horizontal swipe-back on mobile when a chat thread is open
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.body.dataset.chatThreadOpen = isMobileViewport && mobileShowThread ? 'true' : 'false';
+    return () => {
+      delete document.body.dataset.chatThreadOpen;
+    };
+  }, [isMobileViewport, mobileShowThread]);
+
+  useEffect(() => {
+    const handleSwipeBack = () => setMobileShowThread(false);
+    window.addEventListener('familyhub:chat-swipe-back', handleSwipeBack);
+    return () => window.removeEventListener('familyhub:chat-swipe-back', handleSwipeBack);
+  }, []);
+
+  // Load and listen for user-defined contact display name aliases
+  useEffect(() => {
+    if (!myUid) return;
+    setContactAliases(personalChatService.getContactAliases(myUid));
+    if (authReady) {
+      personalChatService.loadContactAliases(myUid).then(setContactAliases);
+    }
+    const handleAliasUpdate = () => {
+      setContactAliases(personalChatService.getContactAliases(myUid));
+    };
+    window.addEventListener('familyhub:aliases-updated', handleAliasUpdate);
+    return () => window.removeEventListener('familyhub:aliases-updated', handleAliasUpdate);
+  }, [myUid, authReady]);
 
   const chatRoomId = family?.id ? `${family.id}_general` : '';
   const [familyChatPrefs, setFamilyChatPrefs] = useState<ChatItemPreference>({});
 
   // Load saved Family Group chat preferences
   useEffect(() => {
-    if (chatRoomId && user?.id) {
-      setFamilyChatPrefs(personalChatService.getFamilyChatPrefs(chatRoomId, user.id));
+    if (chatRoomId && myUid) {
+      setFamilyChatPrefs(personalChatService.getFamilyChatPrefs(chatRoomId, myUid));
     } else {
       setFamilyChatPrefs({});
     }
-  }, [chatRoomId, user?.id]);
+  }, [chatRoomId, myUid]);
 
   // Subscribe to all user personal 1:1 & private group chats (including cross-family direct contacts)
   useEffect(() => {
-    if (!family?.id || !user?.id) {
+    const verifiedUid = auth.currentUser?.uid;
+    if (!authReady || !family?.id || !verifiedUid) {
+      if (!authReady) return;
       setPersonalChats([]);
       setLoadingPersonalChats(false);
       return;
@@ -242,15 +289,18 @@ export const FamilyChatView: React.FC = () => {
     setLoadingPersonalChats(true);
     const unsub = personalChatService.subscribeUserPersonalChats(
       family.id,
-      user.id,
+      verifiedUid,
       (liveChats) => {
         setPersonalChats(liveChats);
         setLoadingPersonalChats(false);
       },
-      () => setLoadingPersonalChats(false)
+      (err) => {
+        console.warn('Personal chats subscription error:', err);
+        setLoadingPersonalChats(false);
+      }
     );
     return () => unsub();
-  }, [family?.id, user?.id]);
+  }, [authReady, family?.id, myUid]);
 
   // Debounced directory search from main "Search or start a new chat" input (phone/email)
   useEffect(() => {
@@ -291,10 +341,10 @@ export const FamilyChatView: React.FC = () => {
     role?: string;
     isExternal?: boolean;
   }) => {
-    if (!family?.id || !user || !target.id) return;
+    if (!family?.id || !user || !myUid || !target.id) return;
 
     const effectiveFamilyId = target.isExternal ? 'direct' : family.id;
-    const chatId = personalChatService.getPersonalChatId(effectiveFamilyId, user.id, target.id);
+    const chatId = personalChatService.getPersonalChatId(effectiveFamilyId, myUid, target.id);
     const existing = personalChats.find((c) => c.id === chatId);
 
     const now = new Date().toISOString();
@@ -302,10 +352,10 @@ export const FamilyChatView: React.FC = () => {
       id: chatId,
       familyId: effectiveFamilyId,
       ...(target.isExternal ? { isDirectExternal: true } : {}),
-      participantIds: [user.id, target.id].sort(),
+      participantIds: [myUid, target.id].sort(),
       participantDetails: {
-        [user.id]: {
-          id: user.id,
+        [myUid]: {
+          id: myUid,
           name: user.name || user.fullName || 'You',
           avatar: user.avatar || user.profileImage || '',
           email: user.email || '',
@@ -319,7 +369,7 @@ export const FamilyChatView: React.FC = () => {
           role: target.role || 'Member',
         },
       },
-      unreadCounts: { [user.id]: 0, [target.id]: 0 },
+      unreadCounts: { [myUid]: 0, [target.id]: 0 },
       createdAt: now,
       updatedAt: now,
     };
@@ -333,7 +383,7 @@ export const FamilyChatView: React.FC = () => {
     personalChatService
       .ensurePersonalChatExists({
         familyId: family.id,
-        currentUser: user,
+        currentUser: { ...user, id: myUid },
         otherMember: {
           id: target.id,
           name: target.name,
@@ -344,7 +394,19 @@ export const FamilyChatView: React.FC = () => {
         },
         isDirectExternal: target.isExternal,
       })
-      .catch((err) => console.warn('Background personal chat ensure notice:', err));
+      .then((syncedChat) => {
+        setSelectedThread((prev) =>
+          prev.type === 'personal' && prev.chat.id === syncedChat.id
+            ? { type: 'personal', chat: syncedChat }
+            : prev
+        );
+      })
+      .catch((err: any) => {
+        console.warn('Personal chat sync error:', err);
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          showError(err?.message || 'Could not sync personal chat. Please check connection.');
+        }
+      });
   };
 
   // Create a new Private Group and open it right away
@@ -446,87 +508,102 @@ export const FamilyChatView: React.FC = () => {
 
   // Subscribe to Family Group chat room messages & presence
   useEffect(() => {
-    if (!family?.id || !user?.id || !chatRoomId) {
+    if (!authReady || !family?.id || !myUid || !chatRoomId || !user) {
+      if (!authReady) return;
       setMessages([]);
       setLoadingMessages(false);
       return;
     }
 
+    let cancelled = false;
+    const cleanups: Array<() => void> = [];
+    const currentUserWithUid = { ...user, id: myUid };
+
     setLoadingMessages(true);
     initialScrollDone.current = false;
 
-    chatService.ensureChatRoomExists(chatRoomId, family.id, family.name, user.id);
-    chatService.setInChatPresence(chatRoomId, user, true);
+    const init = async () => {
+      await chatService.ensureChatRoomExists(chatRoomId, family.id, family.name, myUid);
+      if (cancelled) return;
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        chatService.setInChatPresence(chatRoomId, user, true);
-      } else {
-        chatService.setInChatPresence(chatRoomId, user, false);
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+      chatService.setInChatPresence(chatRoomId, currentUserWithUid, true);
 
-    const heartbeatInterval = setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        chatService.setInChatPresence(chatRoomId, user, true);
-      }
-    }, 25000);
-
-    const unsubMessages = chatService.subscribeMessages(
-      chatRoomId,
-      100,
-      (liveMessages) => {
-        setMessages(liveMessages);
-        setLoadingMessages(false);
-        setErrorNotice(null);
-
-        if (liveMessages.length > 0) {
-          const lastMsg = liveMessages[liveMessages.length - 1];
-          chatService.updateReadState(chatRoomId, family.id, user.id, lastMsg.id);
-        }
-
-        if (!initialScrollDone.current) {
-          setTimeout(() => {
-            messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
-            initialScrollDone.current = true;
-          }, 50);
+      const handleVisibilityChange = () => {
+        if (document.visibilityState === 'visible' && navigator.onLine) {
+          chatService.setInChatPresence(chatRoomId, currentUserWithUid, true);
         } else {
-          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          chatService.setInChatPresence(chatRoomId, currentUserWithUid, false);
         }
-      },
-      (err) => {
-        console.warn('Real-time chat subscription error:', err);
-        setErrorNotice('Unable to connect to live chat. Please verify your connection.');
-        setLoadingMessages(false);
-      }
-    );
+      };
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      cleanups.push(() =>
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      );
 
-    const unsubPresence = chatService.subscribeActivePresence(
-      chatRoomId,
-      user.id,
-      (activeIds, typers) => {
-        setActiveMemberIds(activeIds);
-        setTypingUsers(typers);
-      }
-    );
+      const heartbeatInterval = setInterval(() => {
+        if (document.visibilityState === 'visible' && navigator.onLine) {
+          chatService.setInChatPresence(chatRoomId, currentUserWithUid, true);
+        }
+      }, 25000);
+      cleanups.push(() => clearInterval(heartbeatInterval));
 
-    setDeletedForMeIds(chatService.getLocalDeletedForIds(chatRoomId, user.id));
-    const unsubCleared = chatService.subscribeClearedAtForUser(
-      chatRoomId,
-      user.id,
-      (ts) => setClearedAtForMe(ts)
-    );
+      const unsubMessages = chatService.subscribeMessages(
+        chatRoomId,
+        100,
+        (liveMessages) => {
+          setMessages(liveMessages);
+          setLoadingMessages(false);
+          setErrorNotice(null);
+
+          if (liveMessages.length > 0) {
+            const lastMsg = liveMessages[liveMessages.length - 1];
+            chatService.updateReadState(chatRoomId, family.id, myUid, lastMsg.id);
+          }
+
+          if (!initialScrollDone.current) {
+            setTimeout(() => {
+              messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+              initialScrollDone.current = true;
+            }, 50);
+          } else {
+            messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          }
+        },
+        (err) => {
+          console.warn('Real-time chat subscription error:', err);
+          setErrorNotice('Unable to connect to live chat. Please verify your connection.');
+          setLoadingMessages(false);
+        }
+      );
+      cleanups.push(unsubMessages);
+
+      const unsubPresence = chatService.subscribeActivePresence(
+        chatRoomId,
+        myUid,
+        (activeIds, typers) => {
+          setActiveMemberIds(activeIds);
+          setTypingUsers(typers);
+        }
+      );
+      cleanups.push(unsubPresence);
+
+      setDeletedForMeIds(chatService.getLocalDeletedForIds(chatRoomId, myUid));
+      const unsubCleared = chatService.subscribeClearedAtForUser(
+        chatRoomId,
+        myUid,
+        (ts) => setClearedAtForMe(ts)
+      );
+      cleanups.push(unsubCleared);
+    };
+
+    init();
 
     return () => {
-      clearInterval(heartbeatInterval);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      unsubCleared();
-      chatService.setInChatPresence(chatRoomId, user, false);
-      unsubMessages();
-      unsubPresence();
+      cancelled = true;
+      cleanups.forEach((fn) => fn());
+      chatService.setInChatPresence(chatRoomId, currentUserWithUid, false);
     };
-  }, [chatRoomId, family?.id, user?.id]);
+  }, [authReady, chatRoomId, family?.id, myUid]);
 
   // Family Group message handlers
   const handleSendMessage = async (
@@ -645,14 +722,19 @@ export const FamilyChatView: React.FC = () => {
       let msgTime = family.createdAt || '';
 
       if (latestFamilyMsg) {
-        isMine = latestFamilyMsg.senderId === user?.id;
+        isMine = latestFamilyMsg.senderId === myUid || latestFamilyMsg.senderId === user?.id;
         msgTime = latestFamilyMsg.createdAt;
+        const resolvedSender = personalChatService.resolveContactName(
+          contactAliases,
+          latestFamilyMsg.senderId,
+          latestFamilyMsg.senderName || 'Member'
+        );
         if (latestFamilyMsg.deletedAt) {
           preview = 'This message was deleted.';
         } else if (latestFamilyMsg.text?.trim()) {
           preview = isMine
             ? latestFamilyMsg.text.trim()
-            : `${latestFamilyMsg.senderName?.split(' ')[0] || 'Member'}: ${latestFamilyMsg.text.trim()}`;
+            : `${resolvedSender.split(' ')[0] || 'Member'}: ${latestFamilyMsg.text.trim()}`;
         } else if (latestFamilyMsg.attachments?.length) {
           const att = latestFamilyMsg.attachments[0];
           const label =
@@ -665,7 +747,7 @@ export const FamilyChatView: React.FC = () => {
               : att.fileType === 'audio'
               ? '🎤 Voice message'
               : '📎 Attachment';
-          preview = isMine ? label : `${latestFamilyMsg.senderName?.split(' ')[0] || 'Member'}: ${label}`;
+          preview = isMine ? label : `${resolvedSender.split(' ')[0] || 'Member'}: ${label}`;
         }
       }
 
@@ -690,15 +772,18 @@ export const FamilyChatView: React.FC = () => {
       const isGroup = Boolean(chat.isGroup);
       const otherId = isGroup
         ? undefined
-        : chat.participantIds.find((id) => id !== user?.id) || '';
+        : chat.participantIds.find((id) => id !== myUid) || '';
       const other = otherId ? chat.participantDetails?.[otherId] : undefined;
-      const title = isGroup
+      const rawTitle = isGroup
         ? chat.groupName || 'Private Group'
         : other?.name || 'Family Member';
-      const prefs = (user?.id && chat.chatPreferences?.[user.id]) || {};
-      const rawUnread = user?.id ? chat.unreadCounts?.[user.id] || 0 : 0;
+      const title = isGroup
+        ? rawTitle
+        : personalChatService.resolveContactName(contactAliases, otherId, rawTitle);
+      const prefs = (myUid && chat.chatPreferences?.[myUid]) || {};
+      const rawUnread = myUid ? chat.unreadCounts?.[myUid] || 0 : 0;
       const unreadCount = rawUnread > 0 ? rawUnread : prefs.markedUnread ? 1 : 0;
-      const isMine = chat.lastMessageSenderId === user?.id;
+      const isMine = chat.lastMessageSenderId === myUid || chat.lastMessageSenderId === user?.id;
 
       rows.push({
         id: chat.id,
@@ -716,7 +801,7 @@ export const FamilyChatView: React.FC = () => {
         lastMessageTime: chat.lastMessageAt || chat.updatedAt || chat.createdAt,
         unreadCount,
         prefs,
-        searchableSubtitle: `${other?.email || ''} ${other?.role || ''}`,
+        searchableSubtitle: `${other?.name || ''} ${other?.email || ''} ${other?.role || ''}`,
         otherId,
       });
     });
@@ -732,7 +817,7 @@ export const FamilyChatView: React.FC = () => {
     });
 
     return rows;
-  }, [family, members.length, visibleFamilyMessages, personalChats, user?.id, familyChatPrefs]);
+  }, [family, members.length, visibleFamilyMessages, personalChats, myUid, user?.id, familyChatPrefs, contactAliases]);
 
   const archivedRows = useMemo(
     () => allUnifiedRows.filter((r) => Boolean(r.prefs.isArchived)),
@@ -776,7 +861,7 @@ export const FamilyChatView: React.FC = () => {
 
   // Family members who do not have an active 1:1 chat row yet (quick 1-tap start)
   const quickFamilyContacts = useMemo(() => {
-    if (!user || showArchivedView) return [];
+    if (!user || !myUid || showArchivedView) return [];
     if (activeFilter === 'groups' || activeFilter === 'unread' || activeFilter === 'favourites') {
       return [];
     }
@@ -784,20 +869,26 @@ export const FamilyChatView: React.FC = () => {
     const activeOtherIds = new Set(
       personalChats
         .filter((c) => !c.isGroup)
-        .map((c) => c.participantIds.find((id) => id !== user.id))
+        .map((c) => c.participantIds.find((id) => id !== myUid))
         .filter(Boolean)
     );
 
     const q = chatSearchQuery.trim().toLowerCase();
     return members.filter((m) => {
       const mId = m.userId || m.id;
-      if (!mId || mId === user.id || m.status === 'removed') return false;
+      if (!mId || mId === myUid || m.status === 'removed') return false;
       if (m.userEmail && user.email && m.userEmail.toLowerCase() === user.email.toLowerCase()) {
         return false;
       }
       if (activeOtherIds.has(mId)) return false;
       if (q) {
+        const displayName = personalChatService.resolveContactName(
+          contactAliases,
+          mId,
+          m.userName || ''
+        );
         return (
+          displayName.toLowerCase().includes(q) ||
           (m.userName || '').toLowerCase().includes(q) ||
           (m.userEmail || '').toLowerCase().includes(q) ||
           (m.role || '').toLowerCase().includes(q)
@@ -805,15 +896,15 @@ export const FamilyChatView: React.FC = () => {
       }
       return true;
     });
-  }, [members, personalChats, user, showArchivedView, activeFilter, chatSearchQuery]);
+  }, [members, personalChats, user, myUid, showArchivedView, activeFilter, chatSearchQuery, contactAliases]);
 
   // Select thread from left list
   const handleSelectRow = (row: UnifiedChatRow) => {
     if (row.kind === 'family') {
       setSelectedThread({ type: 'family' });
       setMobileShowThread(true);
-      if (familyChatPrefs.markedUnread && chatRoomId && user?.id) {
-        const next = personalChatService.setFamilyChatPrefs(chatRoomId, user.id, {
+      if (familyChatPrefs.markedUnread && chatRoomId && myUid) {
+        const next = personalChatService.setFamilyChatPrefs(chatRoomId, myUid, {
           markedUnread: false,
         });
         setFamilyChatPrefs(next);
@@ -821,9 +912,9 @@ export const FamilyChatView: React.FC = () => {
     } else if (row.chat) {
       setSelectedThread({ type: 'personal', chat: row.chat });
       setMobileShowThread(true);
-      if (user?.id && (row.prefs.markedUnread || row.unreadCount > 0)) {
-        personalChatService.updateChatPreference(row.chat.id, user.id, { markedUnread: false });
-        personalChatService.markChatAsRead(row.chat.id, user.id);
+      if (myUid && (row.prefs.markedUnread || row.unreadCount > 0)) {
+        personalChatService.updateChatPreference(row.chat.id, myUid, { markedUnread: false });
+        personalChatService.markChatAsRead(row.chat.id, myUid);
       }
     }
   };
@@ -858,15 +949,15 @@ export const FamilyChatView: React.FC = () => {
     updates: Partial<ChatItemPreference>,
     successMsg?: string
   ) => {
-    if (!user?.id) return;
+    if (!myUid) return;
     setRowMenu(null);
     if (row.kind === 'family') {
       if (!chatRoomId) return;
-      const next = personalChatService.setFamilyChatPrefs(chatRoomId, user.id, updates);
+      const next = personalChatService.setFamilyChatPrefs(chatRoomId, myUid, updates);
       setFamilyChatPrefs(next);
       if (successMsg) showSuccess(successMsg);
     } else if (row.chat) {
-      await personalChatService.updateChatPreference(row.chat.id, user.id, updates);
+      await personalChatService.updateChatPreference(row.chat.id, myUid, updates);
       if (successMsg) showSuccess(successMsg);
     }
   };
@@ -1311,7 +1402,17 @@ export const FamilyChatView: React.FC = () => {
                     Family Contacts
                   </div>
                   {quickFamilyContacts.map((m) => {
-                    const memberNameLower = (m.userName || '').toLowerCase();
+                    const mUid =
+                      m.userId ||
+                      (family?.id && m.id?.startsWith(`${family.id}_`)
+                        ? m.id.slice(family.id.length + 1)
+                        : m.id);
+                    const displayName = personalChatService.resolveContactName(
+                      contactAliases,
+                      mUid,
+                      m.userName || 'Family Member'
+                    );
+                    const memberNameLower = displayName.toLowerCase();
                     const memberNotifCount = notifications.filter((n) => {
                       if (n.readAt) return false;
                       return (
@@ -1326,7 +1427,7 @@ export const FamilyChatView: React.FC = () => {
                         key={m.id}
                         onClick={() =>
                           handleStartPersonalChat({
-                            id: m.userId || m.id,
+                            id: mUid,
                             name: m.userName || 'Family Member',
                             avatar: m.userPhoto,
                             email: m.userEmail,
@@ -1336,10 +1437,10 @@ export const FamilyChatView: React.FC = () => {
                         className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <Avatar src={m.userPhoto} name={m.userName || 'Member'} size="md" />
+                          <Avatar src={m.userPhoto} name={displayName} size="md" />
                           <div className="min-w-0">
                             <p className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {m.userName || 'Family Member'}
+                              {displayName}
                             </p>
                             <p className="text-[11px] text-slate-400 truncate capitalize">
                               {m.role || 'Member'} • Tap to message
@@ -1487,10 +1588,10 @@ export const FamilyChatView: React.FC = () => {
             hideBackOnDesktop={true}
             onBack={() => setMobileShowThread(false)}
             onDeleteChat={async () => {
-              if (!user?.id) return;
+              if (!myUid) return;
               await personalChatService.deleteOrLeavePersonalChat({
                 chatId: liveSelectedPersonalChat.id,
-                currentUserId: user.id,
+                currentUserId: myUid,
                 isGroup: liveSelectedPersonalChat.isGroup,
                 createdBy: liveSelectedPersonalChat.createdBy,
               });
@@ -1567,27 +1668,39 @@ export const FamilyChatView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    if (!user || !family) return;
-                    const calleeIds = members
-                      .filter((m) => (m.userId || m.id) !== user.id && m.status !== 'removed')
-                      .map((m) => m.userId || m.id);
+                    if (!user || !myUid || !family) return;
+                    const resolveMemberUid = (m: typeof members[number]) =>
+                      m.userId ||
+                      (m.id?.startsWith(`${family.id}_`) ? m.id.slice(family.id.length + 1) : '');
+                    const calleeIds = Array.from(
+                      new Set(
+                        members
+                          .filter((m) => !m.status || m.status === 'active' || (m.status as string) === 'approved')
+                          .map(resolveMemberUid)
+                          .filter((id): id is string => Boolean(id) && id !== myUid)
+                      )
+                    ).slice(0, 7);
                     if (calleeIds.length === 0) {
                       showError('Invite family members first to start a group call.');
                       return;
                     }
                     const participantDetails: Record<string, CallParticipantInfo> = {
-                      [user.id]: {
-                        id: user.id,
+                      [myUid]: {
+                        id: myUid,
                         name: user.name || user.fullName || 'You',
                         avatar: user.avatar || user.profileImage || '',
                       },
                     };
                     members.forEach((m) => {
-                      const mid = m.userId || m.id;
+                      const mid = resolveMemberUid(m);
                       if (mid) {
                         participantDetails[mid] = {
                           id: mid,
-                          name: m.userName || 'Member',
+                          name: personalChatService.resolveContactName(
+                            contactAliases,
+                            mid,
+                            m.userName || 'Member'
+                          ),
                           avatar: m.userPhoto || '',
                         };
                       }
@@ -1612,27 +1725,39 @@ export const FamilyChatView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    if (!user || !family) return;
-                    const calleeIds = members
-                      .filter((m) => (m.userId || m.id) !== user.id && m.status !== 'removed')
-                      .map((m) => m.userId || m.id);
+                    if (!user || !myUid || !family) return;
+                    const resolveMemberUid = (m: typeof members[number]) =>
+                      m.userId ||
+                      (m.id?.startsWith(`${family.id}_`) ? m.id.slice(family.id.length + 1) : '');
+                    const calleeIds = Array.from(
+                      new Set(
+                        members
+                          .filter((m) => !m.status || m.status === 'active' || (m.status as string) === 'approved')
+                          .map(resolveMemberUid)
+                          .filter((id): id is string => Boolean(id) && id !== myUid)
+                      )
+                    ).slice(0, 7);
                     if (calleeIds.length === 0) {
                       showError('Invite family members first to start a group video call.');
                       return;
                     }
                     const participantDetails: Record<string, CallParticipantInfo> = {
-                      [user.id]: {
-                        id: user.id,
+                      [myUid]: {
+                        id: myUid,
                         name: user.name || user.fullName || 'You',
                         avatar: user.avatar || user.profileImage || '',
                       },
                     };
                     members.forEach((m) => {
-                      const mid = m.userId || m.id;
+                      const mid = resolveMemberUid(m);
                       if (mid) {
                         participantDetails[mid] = {
                           id: mid,
-                          name: m.userName || 'Member',
+                          name: personalChatService.resolveContactName(
+                            contactAliases,
+                            mid,
+                            m.userName || 'Member'
+                          ),
                           avatar: m.userPhoto || '',
                         };
                       }
@@ -1901,7 +2026,18 @@ export const FamilyChatView: React.FC = () => {
                       )}
 
                       <MessageBubble
-                        message={msg}
+                        message={
+                          isCurrent
+                            ? msg
+                            : {
+                                ...msg,
+                                senderName: personalChatService.resolveContactName(
+                                  contactAliases,
+                                  msg.senderId,
+                                  msg.senderName
+                                ),
+                              }
+                        }
                         isCurrentUser={isCurrent}
                         isFirstInGroup={isFirstInGroup}
                         onReply={(m) => setReplyingTo(m)}
@@ -1913,7 +2049,7 @@ export const FamilyChatView: React.FC = () => {
                         onPreviewAttachment={(att) => setPreviewAttachment(att)}
                         isImportant={isImportant}
                         onToggleImportant={handleToggleImportant}
-                        currentUserId={user?.id || ''}
+                        currentUserId={myUid || user?.id || ''}
                         canPin={familyPermissions.isAdmin}
                         canDeleteForEveryone={familyPermissions.isAdmin}
                       />
@@ -1979,9 +2115,21 @@ export const FamilyChatView: React.FC = () => {
 
                 <div className="flex-1 overflow-y-auto py-4 space-y-3">
                   {members.map((m) => {
-                    const isMe = m.userId === user?.id;
-                    const isOnline = isMe || activeMemberIds.includes(m.userId);
-                    const memberNameLower = (m.userName || '').toLowerCase();
+                    const mUid =
+                      m.userId ||
+                      (family?.id && m.id?.startsWith(`${family.id}_`)
+                        ? m.id.slice(family.id.length + 1)
+                        : '');
+                    const isMe = mUid === myUid || m.userId === user?.id;
+                    const isOnline = isMe || (mUid ? activeMemberIds.includes(mUid) : false);
+                    const displayName = isMe
+                      ? user?.name || user?.fullName || m.userName || 'Member'
+                      : personalChatService.resolveContactName(
+                          contactAliases,
+                          mUid,
+                          m.userName || 'Member'
+                        );
+                    const memberNameLower = displayName.toLowerCase();
                     const memberNotifCount = !isMe
                       ? notifications.filter((n) => {
                           if (n.readAt) return false;
@@ -1996,9 +2144,9 @@ export const FamilyChatView: React.FC = () => {
                       <div
                         key={m.id}
                         onClick={() => {
-                          if (!isMe && m.userId) {
+                          if (!isMe && mUid) {
                             handleStartPersonalChat({
-                              id: m.userId,
+                              id: mUid,
                               name: m.userName || 'Family Member',
                               avatar: m.userPhoto,
                               email: m.userEmail,
@@ -2014,18 +2162,14 @@ export const FamilyChatView: React.FC = () => {
                       >
                         <Avatar
                           src={isMe ? user?.avatar || user?.profileImage || m.userPhoto : m.userPhoto}
-                          name={
-                            isMe
-                              ? user?.name || user?.fullName || m.userName || 'Member'
-                              : m.userName || 'Member'
-                          }
+                          name={displayName}
                           size="md"
                           status={isOnline ? 'online' : undefined}
                         />
                         <div className="overflow-hidden flex-1">
                           <div className="flex items-center gap-1.5">
                             <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                              {m.userName || 'Member'}
+                              {displayName}
                             </p>
                             {isMe && (
                               <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-bold bg-indigo-50 dark:bg-indigo-950 px-1.5 py-0.2 rounded-full">
@@ -2052,8 +2196,27 @@ export const FamilyChatView: React.FC = () => {
                           </div>
                         </div>
 
-                        {!isMe && m.userId && (
+                        {!isMe && mUid && (
                           <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setInspectedContact({
+                                  userId: mUid,
+                                  originalName: m.userName || 'Family Member',
+                                  avatar: m.userPhoto,
+                                  email: m.userEmail,
+                                  role: m.role,
+                                  isOnline,
+                                });
+                              }}
+                              className="p-1.5 rounded-full text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer"
+                              title="Contact profile & edit saved name"
+                              aria-label="Contact profile and edit name"
+                            >
+                              <Info className="w-4 h-4" />
+                            </button>
                             {memberNotifCount > 0 ? (
                               <span
                                 className="min-w-[20px] h-[20px] px-1.5 rounded-full bg-emerald-500 text-white text-[10px] font-extrabold flex items-center justify-center shadow-2xs"
@@ -2095,6 +2258,34 @@ export const FamilyChatView: React.FC = () => {
           style={{ top: rowMenu.top, left: rowMenu.left }}
           className="fixed w-[220px] bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl py-1.5 z-50 animate-in fade-in zoom-in-95 duration-100"
         >
+          {rowMenu.row.kind === 'personal' && !rowMenu.row.isGroup && rowMenu.row.otherId && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = rowMenu.row;
+                const other = target.otherId
+                  ? target.chat?.participantDetails?.[target.otherId]
+                  : undefined;
+                setRowMenu(null);
+                if (target.otherId) {
+                  setInspectedContact({
+                    userId: target.otherId,
+                    originalName: other?.name || target.title,
+                    avatar: other?.avatar || target.avatar,
+                    email: other?.email,
+                    role: other?.role,
+                    familyId: target.chat?.familyId,
+                    isExternal: target.isExternal,
+                  });
+                }
+              }}
+              className="w-full flex items-center gap-3 px-4 py-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-left cursor-pointer"
+            >
+              <Info className="w-4 h-4 shrink-0" />
+              <span>Contact profile & edit name</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() =>
@@ -2255,6 +2446,85 @@ export const FamilyChatView: React.FC = () => {
       />
 
       <UserProfileModal isOpen={profileModalOpen} onClose={() => setProfileModalOpen(false)} />
+
+      {/* Contact Profile Info & Saved Name Editor Modal */}
+      <ContactProfileInfoModal
+        isOpen={Boolean(inspectedContact)}
+        onClose={() => setInspectedContact(null)}
+        currentUserId={myUid}
+        aliases={contactAliases}
+        contact={inspectedContact}
+        onOpenChat={(target) => {
+          setShowMembersDrawer(false);
+          handleStartPersonalChat({
+            id: target.userId,
+            name: target.originalName,
+            avatar: target.avatar,
+            email: target.email,
+            phone: target.phone,
+            role: target.role,
+            isExternal: target.isExternal,
+          });
+        }}
+        onStartVoiceCall={(target) => {
+          if (!user || !myUid) return;
+          const famId = target.isExternal ? 'direct' : (target.familyId || family?.id || 'direct');
+          const resolvedName = personalChatService.resolveContactName(
+            contactAliases,
+            target.userId,
+            target.originalName
+          );
+          startCall({
+            familyId: famId,
+            chatId: personalChatService.getPersonalChatId(famId, myUid, target.userId),
+            chatName: resolvedName,
+            isGroup: false,
+            type: 'audio',
+            calleeIds: [target.userId],
+            participantDetails: {
+              [myUid]: {
+                id: myUid,
+                name: user.name || user.fullName || 'You',
+                avatar: user.avatar || user.profileImage || '',
+              },
+              [target.userId]: {
+                id: target.userId,
+                name: resolvedName,
+                avatar: target.avatar || '',
+              },
+            },
+          });
+        }}
+        onStartVideoCall={(target) => {
+          if (!user || !myUid) return;
+          const famId = target.isExternal ? 'direct' : (target.familyId || family?.id || 'direct');
+          const resolvedName = personalChatService.resolveContactName(
+            contactAliases,
+            target.userId,
+            target.originalName
+          );
+          startCall({
+            familyId: famId,
+            chatId: personalChatService.getPersonalChatId(famId, myUid, target.userId),
+            chatName: resolvedName,
+            isGroup: false,
+            type: 'video',
+            calleeIds: [target.userId],
+            participantDetails: {
+              [myUid]: {
+                id: myUid,
+                name: user.name || user.fullName || 'You',
+                avatar: user.avatar || user.profileImage || '',
+              },
+              [target.userId]: {
+                id: target.userId,
+                name: resolvedName,
+                avatar: target.avatar || '',
+              },
+            },
+          });
+        }}
+      />
 
       {/* Notifications Modal */}
       <Modal

@@ -12,7 +12,7 @@ import {
   onSnapshot,
   limit,
 } from 'firebase/firestore';
-import { db, cleanFirestoreData } from '../lib/firebase';
+import { auth, db, cleanFirestoreData } from '../lib/firebase';
 import { uploadFileResilient } from '../lib/storageHelper';
 import {
   Family,
@@ -124,11 +124,11 @@ class FamilyService {
       console.warn("Could not create initial chat room or chat member:", err);
     }
 
-    // 5. Initial active invite code record
+    // 5. Initial active invite code record (keyed by unguessable inviteCode for safe direct lookup)
     try {
-      const inviteDocRef = doc(collection(db, 'familyInvites'));
+      const inviteDocRef = doc(db, 'familyInvites', inviteCode);
       const inviteData: FamilyInvite = {
-        id: inviteDocRef.id,
+        id: inviteCode,
         familyId,
         familyName: params.name.trim(),
         familyPhoto: params.photo || undefined,
@@ -140,7 +140,7 @@ class FamilyService {
         expiresAt: new Date(Date.now() + 86400000 * 30).toISOString(), // 30 days
         createdAt: now,
       };
-      await setDoc(inviteDocRef, inviteData);
+      await setDoc(inviteDocRef, cleanFirestoreData(inviteData));
     } catch (err) {
       console.warn("Could not create initial invite code document:", err);
     }
@@ -276,27 +276,26 @@ class FamilyService {
     role: 'admin' | 'member';
     email?: string;
   }): Promise<FamilyInvite> {
-    const inviteCol = collection(db, 'familyInvites');
-    const inviteDocRef = doc(inviteCol);
     const inviteCode = generateSecureInviteCode();
+    const inviteDocRef = doc(db, 'familyInvites', inviteCode);
     const now = new Date().toISOString();
 
     const inviteData: FamilyInvite = {
-      id: inviteDocRef.id,
+      id: inviteCode,
       familyId: params.familyId,
       familyName: params.familyName,
       familyPhoto: params.familyPhoto,
       invitedBy: params.invitedBy.id,
       invitedByName: params.invitedBy.name,
       inviteCode,
-      email: params.email?.trim() || undefined,
+      email: params.email?.trim().toLowerCase() || undefined,
       role: params.role,
       status: 'pending',
       expiresAt: new Date(Date.now() + 86400000 * 7).toISOString(), // 7 days expiration
       createdAt: now,
     };
 
-    await setDoc(inviteDocRef, inviteData);
+    await setDoc(inviteDocRef, cleanFirestoreData(inviteData));
 
     await this.logActivity({
       familyId: params.familyId,
@@ -315,23 +314,47 @@ class FamilyService {
    */
   async getInviteByCode(code: string): Promise<FamilyInvite> {
     const normalized = code.trim().toUpperCase();
-    const q = query(
-      collection(db, 'familyInvites'),
-      where('inviteCode', '==', normalized),
-      where('status', '==', 'pending'),
-      limit(1)
-    );
+    let invite: FamilyInvite | null = null;
 
-    const snap = await getDocs(q);
-    if (snap.empty) {
+    // 1. Direct lookup by unguessable inviteCode doc ID (does not expose collection list access)
+    try {
+      const directSnap = await getDoc(doc(db, 'familyInvites', normalized));
+      if (directSnap.exists()) {
+        invite = directSnap.data() as FamilyInvite;
+      }
+    } catch {
+      // Fall through to targeted email lookup if doc ID lookup is restricted
+    }
+
+    // 2. Fallback lookup for legacy auto-ID invitations explicitly addressed to caller's email
+    if (!invite && auth.currentUser?.email) {
+      try {
+        const q = query(
+          collection(db, 'familyInvites'),
+          where('inviteCode', '==', normalized),
+          where('email', '==', auth.currentUser.email.toLowerCase()),
+          where('status', '==', 'pending'),
+          limit(1)
+        );
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          invite = snap.docs[0].data() as FamilyInvite;
+        }
+      } catch {
+        // Ignore if not matched
+      }
+    }
+
+    if (!invite || invite.status !== 'pending') {
       throw new Error('Invalid or expired family invitation code. Please check with your family admin.');
     }
 
-    const invite = snap.docs[0].data() as FamilyInvite;
-
     // Verify expiration
     if (new Date(invite.expiresAt).getTime() < Date.now()) {
-      await updateDoc(doc(db, 'familyInvites', invite.id), { status: 'expired' });
+      await updateDoc(doc(db, 'familyInvites', invite.id), {
+        status: 'expired',
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
       throw new Error('This family invitation code has expired.');
     }
 
@@ -348,17 +371,7 @@ class FamilyService {
     const { invite, user } = params;
     const now = new Date().toISOString();
 
-    // Check if family exists and is active
-    const familySnap = await getDoc(doc(db, 'families', invite.familyId));
-    if (!familySnap.exists()) {
-      throw new Error('The target family does not exist.');
-    }
-    const familyData = familySnap.data() as Family;
-    if (familyData.status !== 'active') {
-      throw new Error('This family space is no longer active.');
-    }
-
-    // 1. Create or re-activate family membership: familyMembers/{familyId}_{userId}
+    // 1. Create or re-activate family membership first (validated by Firestore rules against inviteId)
     const membershipId = `${invite.familyId}_${user.id}`;
     const membershipData: FamilyMember = {
       id: membershipId,
@@ -371,10 +384,23 @@ class FamilyService {
       userName: user.name,
       userEmail: user.email,
       userPhoto: user.avatar,
+      inviteId: invite.id,
     };
-    await setDoc(doc(db, 'familyMembers', membershipId), membershipData);
+    await setDoc(doc(db, 'familyMembers', membershipId), cleanFirestoreData(membershipData));
 
-    // 2. Add user to family chat room
+    // 2. Now that membership is established, verify the family exists and is active
+    const familySnap = await getDoc(doc(db, 'families', invite.familyId));
+    if (!familySnap.exists()) {
+      await deleteDoc(doc(db, 'familyMembers', membershipId)).catch(() => {});
+      throw new Error('The target family does not exist.');
+    }
+    const familyData = familySnap.data() as Family;
+    if (familyData.status !== 'active') {
+      await deleteDoc(doc(db, 'familyMembers', membershipId)).catch(() => {});
+      throw new Error('This family space is no longer active.');
+    }
+
+    // 3. Add user to family chat room
     try {
       const chatRoomId = `${invite.familyId}_general`;
       const chatMemberId = `${chatRoomId}_${user.id}`;
@@ -390,17 +416,18 @@ class FamilyService {
       console.warn("Could not add chat member on join:", err);
     }
 
-    // 3. Mark invite as accepted
+    // 4. Mark invite as accepted
     try {
       await updateDoc(doc(db, 'familyInvites', invite.id), {
         status: 'accepted',
+        acceptedBy: user.id,
         updatedAt: now,
       });
     } catch (err) {
       console.warn("Could not mark invite as accepted:", err);
     }
 
-    // 4. Log activity
+    // 5. Log activity
     try {
       await this.logActivity({
         familyId: invite.familyId,
@@ -414,7 +441,7 @@ class FamilyService {
       console.warn("Could not log join activity:", err);
     }
 
-    // 5. Send notification to inviter
+    // 6. Send notification to inviter
     try {
       const notifDocRef = doc(collection(db, 'notifications'));
       await setDoc(notifDocRef, {

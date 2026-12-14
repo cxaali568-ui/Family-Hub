@@ -390,7 +390,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             {!isDeleted && message.attachments && message.attachments.length > 0 && (
               <div className={`${isPureSticker ? 'mb-0.5' : 'mb-2'} space-y-2`}>
                 {message.attachments.map((att) => (
-                  <div key={att.id} className="overflow-hidden rounded-xl">
+                  <div
+                    key={att.id}
+                    className={att.fileType === 'sticker' ? 'overflow-visible pt-2 pr-2' : 'overflow-hidden rounded-xl'}
+                  >
                     {att.fileType === 'sticker' ? (
                       <StickerBubbleCard attachment={att} />
                     ) : att.fileType === 'audio' ? (

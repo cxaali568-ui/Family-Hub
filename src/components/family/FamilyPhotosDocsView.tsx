@@ -32,7 +32,7 @@ export const FamilyPhotosDocsView: React.FC<FamilyPhotosDocsViewProps> = ({ mode
 
 const FamilyDocumentsDashboard: React.FC = () => {
   const { currentFamily, familyPermissions } = useFamily();
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
 
   const [documents, setDocuments] = useState<FamilyDocument[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,6 +50,7 @@ const FamilyDocumentsDashboard: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (!authReady) return;
     if (!currentFamily?.id) {
       setDocuments([]);
       setLoading(false);
@@ -62,7 +63,7 @@ const FamilyDocumentsDashboard: React.FC = () => {
     });
 
     return () => unsubscribe();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {

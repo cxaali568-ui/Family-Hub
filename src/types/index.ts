@@ -19,6 +19,7 @@ export interface User {
   roleInFamily?: Role;
   status: 'online' | 'away' | 'offline';
   bio?: string;
+  contactAliases?: Record<string, string>;
   createdAt: string;
   updatedAt?: string;
   lastLoginAt?: string;
@@ -52,6 +53,7 @@ export interface FamilyMember {
   userName?: string;
   userEmail?: string;
   userPhoto?: string;
+  inviteId?: string;
 }
 
 export type FamilyMembership = FamilyMember;
@@ -187,9 +189,13 @@ export interface FamilyInvite {
   status: 'pending' | 'accepted' | 'expired' | 'cancelled';
   expiresAt: string;
   createdAt: string;
+  updatedAt?: string;
+  acceptedBy?: string;
 }
 
 export interface StickerMeta {
+  stickerId?: string;
+  imageUrl?: string;
   emoji?: string;
   caption?: string;
   bgGradient?: string;

@@ -12,6 +12,7 @@ import {
   setDoc,
   getDoc,
   updateDoc,
+  deleteDoc,
   serverTimestamp,
 } from 'firebase/firestore';
 import { auth, db, cleanFirestoreData } from '../lib/firebase';
@@ -44,6 +45,113 @@ class AuthService {
       default:
         return error?.message || 'An unexpected authentication error occurred.';
     }
+  }
+
+  /**
+   * Syncs public name-only directory (/userDirectory/{uid}) and exact-match lookup indexes
+   * (/userLookupByEmail/{emailLower}, /userLookupByPhone/{digits}) so /users stays strictly private.
+   */
+  private async syncUserLookupRecords(
+    userProfile: User,
+    prevPhoneNormalized?: string
+  ): Promise<void> {
+    if (!userProfile?.id) return;
+    if (auth.currentUser && auth.currentUser.uid !== userProfile.id) return;
+
+    const displayName = (
+      userProfile.name ||
+      userProfile.fullName ||
+      userProfile.email?.split('@')[0] ||
+      'User'
+    ).trim();
+    const avatar = userProfile.avatar || userProfile.profileImage || '';
+    const updatedAt = userProfile.updatedAt || new Date().toISOString();
+
+    const tasks: Promise<void>[] = [];
+
+    // 1. Minimal public directory (zero PII)
+    tasks.push(
+      setDoc(
+        doc(db, 'userDirectory', userProfile.id),
+        {
+          id: userProfile.id,
+          name: displayName,
+          nameLower: displayName.toLowerCase(),
+          avatar,
+          updatedAt,
+        },
+        { merge: true }
+      ).catch((err) => console.warn('Background userDirectory sync non-fatal:', err))
+    );
+
+    // 2. Exact email lookup (rules require auth.token.email.lower() == emailKey)
+    const tokenEmailLower = (auth.currentUser?.email || '').trim().toLowerCase();
+    const profileEmailLower = (userProfile.email || userProfile.emailLower || '').trim().toLowerCase();
+    const emailKey = tokenEmailLower || profileEmailLower;
+    if (emailKey && emailKey.includes('@') && !emailKey.includes('/')) {
+      tasks.push(
+        setDoc(
+          doc(db, 'userLookupByEmail', emailKey),
+          {
+            uid: userProfile.id,
+            displayName,
+            avatar,
+            updatedAt,
+          },
+          { merge: true }
+        ).catch((err) => console.warn('Background userLookupByEmail sync non-fatal:', err))
+      );
+    }
+
+    // 3. Exact phone lookup(s) (7-15 digits + optional 10-digit local tail)
+    const normalizedPhone = (userProfile.phoneNormalized || userProfile.phone || '').replace(/\D/g, '');
+    const newPhoneKeys = new Set<string>();
+    if (/^[0-9]{7,15}$/.test(normalizedPhone)) {
+      newPhoneKeys.add(normalizedPhone);
+      if (normalizedPhone.length > 10) {
+        const tail10 = normalizedPhone.slice(-10);
+        if (/^[0-9]{10}$/.test(tail10)) {
+          newPhoneKeys.add(tail10);
+        }
+      }
+    }
+
+    for (const phoneKey of newPhoneKeys) {
+      tasks.push(
+        setDoc(
+          doc(db, 'userLookupByPhone', phoneKey),
+          {
+            uid: userProfile.id,
+            displayName,
+            avatar,
+            updatedAt,
+          },
+          { merge: true }
+        ).catch((err) => console.warn('Background userLookupByPhone sync non-fatal:', err))
+      );
+    }
+
+    // Clean up old phone lookup keys if the user changed or cleared their phone number
+    if (prevPhoneNormalized && prevPhoneNormalized !== normalizedPhone) {
+      const oldKeys = new Set<string>();
+      if (/^[0-9]{7,15}$/.test(prevPhoneNormalized)) {
+        oldKeys.add(prevPhoneNormalized);
+        if (prevPhoneNormalized.length > 10) {
+          oldKeys.add(prevPhoneNormalized.slice(-10));
+        }
+      }
+      for (const oldKey of oldKeys) {
+        if (!newPhoneKeys.has(oldKey)) {
+          tasks.push(
+            deleteDoc(doc(db, 'userLookupByPhone', oldKey)).catch(() => {
+              // Ignore cleanup errors if old doc absent or owned differently
+            })
+          );
+        }
+      }
+    }
+
+    await Promise.allSettled(tasks);
   }
 
   /**
@@ -93,6 +201,7 @@ class AuthService {
       }) as User;
 
       await setDoc(doc(db, 'users', fbUser.uid), userProfile);
+      await this.syncUserLookupRecords(userProfile);
 
       return userProfile;
     } catch (error: any) {
@@ -157,6 +266,8 @@ class AuthService {
           status: 'online',
         };
       }
+
+      void this.syncUserLookupRecords(userProfile);
 
       return userProfile;
     } catch (error: any) {
@@ -273,11 +384,23 @@ class AuthService {
       }
     }
 
+    let prevPhoneNormalized: string | undefined;
+    if (updates.phone !== undefined) {
+      try {
+        const existing = await this.getUserProfile(userId);
+        prevPhoneNormalized = (existing?.phoneNormalized || existing?.phone || '').replace(/\D/g, '') || undefined;
+      } catch {
+        // Non-fatal
+      }
+    }
+
     const userRef = doc(db, 'users', userId);
     await setDoc(userRef, cleanUpdates, { merge: true });
 
     const updated = await this.getUserProfile(userId);
-    return updated || ({ id: userId, ...cleanUpdates } as User);
+    const finalProfile = updated || ({ id: userId, ...cleanUpdates } as User);
+    void this.syncUserLookupRecords(finalProfile, prevPhoneNormalized);
+    return finalProfile;
   }
 
   /**
@@ -293,6 +416,7 @@ class AuthService {
       try {
         const userProfile = await this.getUserProfile(fbUser.uid);
         if (userProfile) {
+          void this.syncUserLookupRecords(userProfile);
           callback(userProfile, false);
         } else {
           // Construct baseline profile if Firestore doc is indexing
@@ -305,6 +429,7 @@ class AuthService {
             createdAt: new Date().toISOString(),
             status: 'online',
           };
+          void this.syncUserLookupRecords(baseline);
           callback(baseline, false);
         }
       } catch (err) {

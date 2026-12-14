@@ -32,7 +32,7 @@ import { ChildDetailModal } from './ChildDetailModal';
 import { BirthdayCardModal } from './BirthdayCardModal';
 
 export const ChildrenProfilesView: React.FC = () => {
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
   const { currentFamily, familyPermissions } = useFamily();
   const { showSuccess, showError } = useToast();
 
@@ -55,6 +55,7 @@ export const ChildrenProfilesView: React.FC = () => {
 
   // Subscribe to real-time children records
   useEffect(() => {
+    if (!authReady) return;
     if (!currentFamily?.id) {
       setChildren([]);
       setLoading(false);
@@ -75,7 +76,7 @@ export const ChildrenProfilesView: React.FC = () => {
     );
 
     return () => unsub();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   // Distinct schools and classes for quick filters
   const distinctSchools = Array.from(

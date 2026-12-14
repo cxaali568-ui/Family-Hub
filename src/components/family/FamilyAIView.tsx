@@ -40,7 +40,7 @@ import { childService } from '../../services/childService';
 
 export const FamilyAIView: React.FC = () => {
   const { currentFamily, members } = useFamily();
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
 
   const [conversations, setConversations] = useState<FamilyAIConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -71,7 +71,7 @@ export const FamilyAIView: React.FC = () => {
 
   // Subscribe to family AI conversations
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsubscribe = familyAIService.subscribeFamilyAIConversations(
       currentFamily.id,
       (convs) => {
@@ -82,11 +82,11 @@ export const FamilyAIView: React.FC = () => {
       }
     );
     return () => unsubscribe();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   // Load family context records
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsubBills = billService.subscribeAllActiveBills(currentFamily.id, setFamilyBills);
     const unsubEvents = eventService.subscribeEvents(currentFamily.id, setFamilyEvents);
     const currentMonthKey = new Date().toISOString().slice(0, 7);
@@ -101,7 +101,7 @@ export const FamilyAIView: React.FC = () => {
       unsubNotes();
       unsubChildren();
     };
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   const activeConversation =
     conversations.find((c) => c.id === activeConvId) || conversations[0] || null;

@@ -47,7 +47,7 @@ import { AddAppointmentModal } from '../medical/AddAppointmentModal';
 
 export const FamilyMedicalView: React.FC = () => {
   const { currentFamily, familyRole, familyPermissions } = useFamily();
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
   const { showSuccess, showError } = useToast();
 
   const familyId = currentFamily?.id || '';
@@ -79,6 +79,7 @@ export const FamilyMedicalView: React.FC = () => {
 
   // Subscriptions
   useEffect(() => {
+    if (!authReady) return;
     if (!familyId) {
       setLoading(false);
       return;
@@ -126,7 +127,7 @@ export const FamilyMedicalView: React.FC = () => {
       unsubMembers();
       unsubChildren();
     };
-  }, [familyId, user, familyRole]);
+  }, [authReady, familyId, user, familyRole]);
 
   // Handlers
   const handleDeleteProfile = async (profile: MedicalProfile) => {

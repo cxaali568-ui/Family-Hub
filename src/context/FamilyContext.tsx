@@ -133,7 +133,7 @@ const resolveInitialFamilyState = (userId?: string) => {
 };
 
 export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
   const initialSnapshot = resolveInitialFamilyState(user?.id);
 
   const [userFamilies, setUserFamilies] = useState<Array<{ family: Family; membership: FamilyMember }>>(
@@ -248,16 +248,19 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   useEffect(() => {
+    if (!authReady) return;
     refreshFamilyData();
-  }, [user?.id]);
+  }, [user?.id, authReady]);
 
   // Real-time subscription to active family members & activities
   useEffect(() => {
-    if (!currentFamily?.id || !user?.id) {
-      setMembers([]);
-      setActivityLogs([]);
-      setNotes([]);
-      setUrgentItems([]);
+    if (!currentFamily?.id || !user?.id || !authReady) {
+      if (!user?.id) {
+        setMembers([]);
+        setActivityLogs([]);
+        setNotes([]);
+        setUrgentItems([]);
+      }
       return;
     }
 
@@ -312,7 +315,7 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       unsubActivities();
       unsubNotes();
     };
-  }, [currentFamily?.id, user?.id]);
+  }, [currentFamily?.id, user?.id, authReady]);
 
   const switchFamily = (familyId: string) => {
     const target = userFamilies.find(f => f.family.id === familyId);

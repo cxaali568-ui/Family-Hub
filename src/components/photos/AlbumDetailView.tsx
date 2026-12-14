@@ -8,6 +8,7 @@ import {
 import { photoService } from '../../services/photoService';
 import { photoFavoriteService } from '../../services/photoFavoriteService';
 import { albumService } from '../../services/albumService';
+import { useAuth } from '../../context/AuthContext';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
 import { EmptyState } from '../ui/EmptyState';
@@ -59,6 +60,7 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
   onAlbumUpdated,
   onAlbumDeleted,
 }) => {
+  const { authReady } = useAuth();
   const [album, setAlbum] = useState<PhotoAlbum>(initialAlbum);
   const [photos, setPhotos] = useState<FamilyPhoto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -83,6 +85,7 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
 
   // Subscribe to album's photos
   useEffect(() => {
+    if (!authReady) return;
     setLoading(true);
     const unsubscribe = photoService.subscribeAlbumPhotos(
       familyId,
@@ -93,7 +96,7 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
       }
     );
     return () => unsubscribe();
-  }, [familyId, album.id]);
+  }, [authReady, familyId, album.id]);
 
   // Filtered photos
   const filteredPhotos = photos.filter((p) => {

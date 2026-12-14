@@ -68,7 +68,7 @@ const MONTH_NAMES = [
 
 export const FamilyExpensesView: React.FC = () => {
   const { currentFamily, familyPermissions } = useFamily();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, authReady } = useAuth();
 
   // Active Month & Year Selection
   const today = new Date();
@@ -120,7 +120,7 @@ export const FamilyExpensesView: React.FC = () => {
 
   // 1. Ensure Default Categories & Subscribe Categories
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     if (currentUser?.id) {
       expenseCategoryService.ensureDefaultCategories(currentFamily.id, currentUser.id);
     }
@@ -128,20 +128,20 @@ export const FamilyExpensesView: React.FC = () => {
       setCategories(cats);
     });
     return () => unsub();
-  }, [currentFamily?.id, currentUser?.id]);
+  }, [authReady, currentFamily?.id, currentUser?.id]);
 
   // 2. Subscribe to Budget for the active month
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsub = budgetService.subscribeBudget(currentFamily.id, selectedMonthKey, (b) => {
       setBudget(b);
     });
     return () => unsub();
-  }, [currentFamily?.id, selectedMonthKey]);
+  }, [authReady, currentFamily?.id, selectedMonthKey]);
 
   // 3. Subscribe to Expenses for the active month
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     setLoadingExpenses(true);
     setCurrentPage(1);
 
@@ -155,16 +155,16 @@ export const FamilyExpensesView: React.FC = () => {
     );
 
     return () => unsub();
-  }, [currentFamily?.id, selectedMonthKey]);
+  }, [authReady, currentFamily?.id, selectedMonthKey]);
 
   // 4. Subscribe to Member Profiles for Payer / For Person Dropdowns
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsub = memberProfileService.subscribeMemberProfiles(currentFamily.id, (mList) => {
       setMemberProfiles(mList);
     });
     return () => unsub();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   // Month navigation handlers
   const handlePreviousMonth = () => {

@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef } from 'r
 import { AppNotification } from '../types';
 import { notificationService } from '../services/notificationService';
 import { useAuth } from './AuthContext';
+import { auth } from '../lib/firebase';
 
 interface NotificationContextType {
   notifications: AppNotification[];
@@ -81,8 +82,8 @@ export const triggerDeviceNotification = async (title: string, body: string): Pr
 };
 
 export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user } = useAuth();
-  const userId = user?.id || '';
+  const { user, authReady } = useAuth();
+  const userId = auth.currentUser?.uid || user?.id || '';
 
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
@@ -171,6 +172,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
   };
 
   useEffect(() => {
+    if (!authReady) return;
     if (!userId) {
       setNotifications([]);
       setUnreadCount(0);
@@ -193,7 +195,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({ 
     });
 
     return () => unsub();
-  }, [userId, mobilePushEnabled]);
+  }, [authReady, userId, mobilePushEnabled]);
 
   const markAsRead = async (id: string) => {
     // Optimistic mark

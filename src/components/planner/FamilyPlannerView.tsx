@@ -67,7 +67,7 @@ import {
 
 export const FamilyPlannerView: React.FC = () => {
   const { currentFamily, members: familyMemberships, setCurrentRoute } = useFamily();
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
 
   const familyId = currentFamily?.id || '';
 
@@ -125,7 +125,7 @@ export const FamilyPlannerView: React.FC = () => {
 
   // Real-time Subscriptions across all family modules
   useEffect(() => {
-    if (!familyId) return;
+    if (!authReady || !familyId) return;
 
     const unsubEvents = eventService.subscribeEvents(familyId, setEvents);
     const unsubReminders = eventService.subscribeReminders(familyId, setReminders);
@@ -144,7 +144,7 @@ export const FamilyPlannerView: React.FC = () => {
       unsubBills();
       unsubNotes();
     };
-  }, [familyId]);
+  }, [authReady, familyId]);
 
   // Compute Active Date Window based on current view & date
   const dateWindow = useMemo(() => {

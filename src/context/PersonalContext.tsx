@@ -16,6 +16,7 @@ import {
 } from '../types';
 import { personalService } from '../services/personalService';
 import { useAuth } from './AuthContext';
+import { auth } from '../lib/firebase';
 
 interface PersonalContextType {
   profile: PersonalProfile | null;
@@ -72,8 +73,8 @@ interface PersonalContextType {
 const PersonalContext = createContext<PersonalContextType | undefined>(undefined);
 
 export const PersonalProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user } = useAuth();
-  const ownerId = user?.id || '';
+  const { user, authReady } = useAuth();
+  const ownerId = auth.currentUser?.uid || user?.id || '';
 
   const [profile, setProfile] = useState<PersonalProfile | null>(null);
   const [isUnlockedInSession, setIsUnlockedInSession] = useState<boolean>(false);
@@ -90,7 +91,7 @@ export const PersonalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [albums, setAlbums] = useState<PersonalAlbum[]>([]);
   const [aiConversations, setAiConversations] = useState<PersonalAIConversation[]>([]);
 
-  // Reset and subscribe strictly for current ownerId
+  // Reset and subscribe strictly for current ownerId once Firebase Auth is ready
   useEffect(() => {
     if (!ownerId) {
       setProfile(null);
@@ -112,7 +113,11 @@ export const PersonalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setProfile(p);
     setIsUnlockedInSession(!p.isLockEnabled);
 
-    // Subscriptions strictly scoped to ownerId
+    if (!authReady) {
+      return;
+    }
+
+    // Subscriptions strictly scoped to ownerId after Firebase Auth restores session
     const unsubExpenses = personalService.subscribeExpenses(ownerId, setExpenses);
     const unsubSchoolWork = personalService.subscribeSchoolWork(ownerId, setSchoolWork);
     const unsubNotes = personalService.subscribeNotes(ownerId, setNotes);
@@ -136,7 +141,7 @@ export const PersonalProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       unsubAlbums();
       unsubAI();
     };
-  }, [ownerId]);
+  }, [ownerId, authReady]);
 
   const isLocked = Boolean(profile?.isLockEnabled && !isUnlockedInSession);
 

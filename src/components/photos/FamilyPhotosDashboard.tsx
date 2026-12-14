@@ -46,7 +46,7 @@ import {
 type PhotoDashboardTab = 'albums' | 'all_photos' | 'favorites' | 'archive';
 
 export const FamilyPhotosDashboard: React.FC = () => {
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
   const { currentFamily } = useFamily();
   const familyId = currentFamily?.id || '';
 
@@ -72,7 +72,7 @@ export const FamilyPhotosDashboard: React.FC = () => {
 
   // Subscriptions
   useEffect(() => {
-    if (!familyId) return;
+    if (!authReady || !familyId) return;
     setLoading(true);
 
     const unsubAlbums = albumService.subscribeAlbums(familyId, (loadedAlbums) => {
@@ -112,7 +112,7 @@ export const FamilyPhotosDashboard: React.FC = () => {
       unsubMembers();
       unsubFavorites();
     };
-  }, [familyId, user?.id]);
+  }, [authReady, familyId, user?.id]);
 
   if (!user || !familyId) {
     return (

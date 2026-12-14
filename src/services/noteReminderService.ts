@@ -1,4 +1,4 @@
-import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, collection } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { FamilyNote, ReminderOption } from '../types';
 
@@ -69,8 +69,9 @@ class NoteReminderService {
 
             // Send notification
             const notifCol = collection(db, 'notifications');
-            await addDoc(notifCol, {
-              id: `notif_rem_${note.id}_${Date.now()}`,
+            const notifRef = doc(notifCol);
+            await setDoc(notifRef, {
+              id: notifRef.id,
               recipientUserId,
               familyId: note.familyId,
               type: 'note_reminder',

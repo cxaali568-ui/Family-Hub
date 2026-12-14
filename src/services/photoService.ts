@@ -10,7 +10,6 @@ import {
   onSnapshot,
   collectionGroup,
   where,
-  addDoc,
 } from 'firebase/firestore';
 import {
   ref,
@@ -75,8 +74,7 @@ class PhotoService {
     try {
       const q = query(
         collectionGroup(db, 'photos'),
-        where('familyId', '==', familyId),
-        orderBy('createdAt', 'desc')
+        where('familyId', '==', familyId)
       );
 
       return onSnapshot(
@@ -89,10 +87,11 @@ class PhotoService {
               list.push(photo);
             }
           });
+          list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
           callback(list.slice(0, limitCount));
         },
         (error) => {
-          console.warn('CollectionGroup photos query failed, trying album fallback:', error);
+          console.warn('CollectionGroup photos query failed:', error);
           callback([]);
         }
       );
@@ -228,8 +227,9 @@ class PhotoService {
         const notifCol = collection(db, 'notifications');
         for (const personId of metadata.peopleIds) {
           if (personId !== currentUser.id) {
-            await addDoc(notifCol, {
-              id: `notif_tag_${photo.id}_${personId}_${Date.now()}`,
+            const notifRef = doc(notifCol);
+            await setDoc(notifRef, {
+              id: notifRef.id,
               recipientUserId: personId,
               familyId,
               type: 'photo_tagged',

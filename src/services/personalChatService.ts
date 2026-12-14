@@ -23,7 +23,7 @@ import {
   uploadBytesResumable,
   getDownloadURL,
 } from 'firebase/storage';
-import { auth, db, storage } from '../lib/firebase';
+import { auth, db, storage, waitForAuthReady } from '../lib/firebase';
 import {
   PersonalChat,
   PersonalMessage,
@@ -73,6 +73,61 @@ class PersonalChatService {
   }
 
   /**
+   * Ensures a personalChats/{chatId} parent document exists in Firestore before attaching
+   * subcollection listeners (messages, typing), preventing Missing/Insufficient Permissions race conditions.
+   */
+  async ensureParentChatDocReady(chat: PersonalChat, currentUser: User): Promise<void> {
+    if (!chat?.id) return;
+    try {
+      const fbUser = await waitForAuthReady();
+      const myUid = fbUser?.uid;
+      if (!myUid) return;
+
+      const chatDocRef = doc(db, 'personalChats', chat.id);
+      const snap = await getDoc(chatDocRef);
+      if (snap.exists()) return;
+
+      const participantIds = Array.from(
+        new Set([...(chat.participantIds || []), myUid].filter(Boolean))
+      ).sort();
+      if (participantIds.length < 2) return;
+      const now = new Date().toISOString();
+
+      await setDoc(
+        chatDocRef,
+        sanitizeFirestorePayload({
+          id: chat.id,
+          familyId: chat.familyId || 'direct',
+          ...(chat.isGroup
+            ? {
+                isGroup: true,
+                groupName: chat.groupName || 'Private Group',
+                createdBy: chat.createdBy || myUid,
+              }
+            : {}),
+          ...(chat.isDirectExternal ? { isDirectExternal: true } : {}),
+          participantIds,
+          participantDetails: chat.participantDetails || {
+            [myUid]: {
+              id: myUid,
+              name: currentUser.name || currentUser.fullName || 'You',
+              avatar: currentUser.avatar || currentUser.profileImage || '',
+              email: currentUser.email || '',
+              role: currentUser.roleInFamily || 'Member',
+            },
+          },
+          unreadCounts: chat.unreadCounts || { [myUid]: 0 },
+          createdAt: chat.createdAt || now,
+          updatedAt: now,
+        }),
+        { merge: true }
+      );
+    } catch (err) {
+      console.warn('ensureParentChatDocReady notice:', err);
+    }
+  }
+
+  /**
    * Ensures the personal chat room document exists in Firestore.
    * Supports both same-family members and external FamilyHub contacts found via phone/email.
    */
@@ -90,39 +145,44 @@ class PersonalChatService {
     isDirectExternal?: boolean;
   }): Promise<PersonalChat> {
     const { familyId, currentUser, otherMember, isDirectExternal } = params;
+    const fbUser = await waitForAuthReady();
+    const myUid = fbUser?.uid || currentUser.id;
     const effectiveFamilyId = isDirectExternal ? 'direct' : familyId;
-    const chatId = this.getPersonalChatId(effectiveFamilyId, currentUser.id, otherMember.id);
+    const chatId = this.getPersonalChatId(effectiveFamilyId, myUid, otherMember.id);
     const chatDocRef = doc(db, 'personalChats', chatId);
+
+    const buildParticipantDetails = (existing?: Record<string, PersonalChatParticipant>) => ({
+      ...(existing || {}),
+      [myUid]: {
+        id: myUid,
+        name: currentUser.name || currentUser.fullName || 'Family Member',
+        avatar: currentUser.avatar || currentUser.profileImage || '',
+        email: currentUser.email || '',
+        role: currentUser.roleInFamily || 'Member',
+      },
+      [otherMember.id]: {
+        id: otherMember.id,
+        name: otherMember.name || 'FamilyHub User',
+        avatar: otherMember.avatar || '',
+        email: otherMember.email || '',
+        role: otherMember.role || 'Member',
+      },
+    });
 
     try {
       const snap = await getDoc(chatDocRef);
       if (snap.exists()) {
         const existingData = snap.data() as PersonalChat;
-        const updatedDetails = {
-          ...existingData.participantDetails,
-          [currentUser.id]: {
-            id: currentUser.id,
-            name: currentUser.name || currentUser.fullName || 'Family Member',
-            avatar: currentUser.avatar || currentUser.profileImage || '',
-            email: currentUser.email || '',
-            role: currentUser.roleInFamily || 'Member',
-          },
-          [otherMember.id]: {
-            id: otherMember.id,
-            name: otherMember.name || 'FamilyHub User',
-            avatar: otherMember.avatar || '',
-            email: otherMember.email || '',
-            role: otherMember.role || 'Member',
-          },
-        };
+        const updatedDetails = buildParticipantDetails(existingData.participantDetails);
 
         await updateDoc(chatDocRef, {
-          participantDetails: updatedDetails,
+          participantDetails: sanitizeFirestorePayload(updatedDetails),
           updatedAt: new Date().toISOString(),
-        });
+        }).catch(() => {});
 
         return {
           ...existingData,
+          id: snap.id,
           participantDetails: updatedDetails,
         };
       }
@@ -132,25 +192,10 @@ class PersonalChatService {
         id: chatId,
         familyId: effectiveFamilyId,
         ...(isDirectExternal ? { isDirectExternal: true } : {}),
-        participantIds: [currentUser.id, otherMember.id].sort(),
-        participantDetails: {
-          [currentUser.id]: {
-            id: currentUser.id,
-            name: currentUser.name || currentUser.fullName || 'Family Member',
-            avatar: currentUser.avatar || currentUser.profileImage || '',
-            email: currentUser.email || '',
-            role: currentUser.roleInFamily || 'Member',
-          },
-          [otherMember.id]: {
-            id: otherMember.id,
-            name: otherMember.name || 'FamilyHub User',
-            avatar: otherMember.avatar || '',
-            email: otherMember.email || '',
-            role: otherMember.role || 'Member',
-          },
-        },
+        participantIds: [myUid, otherMember.id].sort(),
+        participantDetails: buildParticipantDetails(),
         unreadCounts: {
-          [currentUser.id]: 0,
+          [myUid]: 0,
           [otherMember.id]: 0,
         },
         createdAt: now,
@@ -159,26 +204,18 @@ class PersonalChatService {
 
       await setDoc(chatDocRef, sanitizeFirestorePayload(newChat));
       return newChat;
-    } catch (err) {
-      console.warn('Could not ensure personal chat exists in Firestore:', err);
+    } catch (err: any) {
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        console.error('Failed to ensure personal chat exists in Firestore:', err);
+        throw err;
+      }
       return {
         id: chatId,
         familyId: effectiveFamilyId,
         ...(isDirectExternal ? { isDirectExternal: true } : {}),
-        participantIds: [currentUser.id, otherMember.id].sort(),
-        participantDetails: {
-          [currentUser.id]: {
-            id: currentUser.id,
-            name: currentUser.name || 'You',
-            avatar: currentUser.avatar,
-          },
-          [otherMember.id]: {
-            id: otherMember.id,
-            name: otherMember.name || 'FamilyHub User',
-            avatar: otherMember.avatar,
-          },
-        },
-        unreadCounts: { [currentUser.id]: 0, [otherMember.id]: 0 },
+        participantIds: [myUid, otherMember.id].sort(),
+        participantDetails: buildParticipantDetails(),
+        unreadCounts: { [myUid]: 0, [otherMember.id]: 0 },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -195,7 +232,8 @@ class PersonalChatService {
     selectedMembers: Array<{ id: string; name: string; avatar?: string; email?: string; role?: string }>;
   }): Promise<PersonalChat> {
     const { familyId, groupName, currentUser, selectedMembers } = params;
-    const creatorId = auth.currentUser?.uid || currentUser.id;
+    const fbUser = await waitForAuthReady();
+    const creatorId = fbUser?.uid || currentUser.id;
     const groupDocRef = doc(collection(db, 'personalChats'));
     const chatId = groupDocRef.id;
     const now = new Date().toISOString();
@@ -243,12 +281,7 @@ class PersonalChatService {
       updatedAt: now,
     };
 
-    try {
-      await setDoc(groupDocRef, sanitizeFirestorePayload(newGroup));
-    } catch (err) {
-      console.warn('Could not save group to Firestore immediately:', err);
-    }
-
+    await setDoc(groupDocRef, sanitizeFirestorePayload(newGroup));
     return newGroup;
   }
 
@@ -274,16 +307,20 @@ class PersonalChatService {
     createdBy?: string;
   }): Promise<void> {
     const { chatId, currentUserId, isGroup, createdBy } = params;
-    if (!chatId || !currentUserId) return;
+    const uid = auth.currentUser?.uid || currentUserId;
+    if (!chatId || !uid) return;
 
     try {
       localStorage.removeItem(`familyhub_pchat_${chatId}`);
-      localStorage.removeItem(`familyhub_pchat_cleared_${chatId}_${currentUserId}`);
+      localStorage.removeItem(`familyhub_pchat_cleared_${chatId}_${uid}`);
+      if (currentUserId && currentUserId !== uid) {
+        localStorage.removeItem(`familyhub_pchat_cleared_${chatId}_${currentUserId}`);
+      }
     } catch {}
 
     const chatDocRef = doc(db, 'personalChats', chatId);
     try {
-      if (!isGroup || createdBy === currentUserId || !createdBy) {
+      if (!isGroup || createdBy === uid || createdBy === currentUserId || !createdBy) {
         // Delete messages first in batch, then parent chat doc
         const messagesCol = collection(db, 'personalChats', chatId, 'messages');
         const snap = await getDocs(query(messagesCol, limit(500)));
@@ -296,7 +333,7 @@ class PersonalChatService {
       } else {
         // Non-creator member leaves the group
         await updateDoc(chatDocRef, {
-          participantIds: arrayRemove(currentUserId),
+          participantIds: arrayRemove(uid),
           updatedAt: new Date().toISOString(),
         });
       }
@@ -316,14 +353,15 @@ class PersonalChatService {
     callback: (chats: PersonalChat[]) => void,
     onError?: (err: Error) => void
   ): () => void {
-    if (!currentUserId || !familyId) {
+    const authUid = auth.currentUser?.uid;
+    if (!authUid || !currentUserId || !familyId) {
       callback([]);
       return () => {};
     }
 
     const q = query(
       collection(db, 'personalChats'),
-      where('participantIds', 'array-contains', currentUserId)
+      where('participantIds', 'array-contains', authUid)
     );
 
     return onSnapshot(
@@ -471,14 +509,24 @@ class PersonalChatService {
     type?: 'text' | 'image' | 'voice' | 'file';
   }): Promise<string> {
     const { chatId, familyId, sender, recipient, text, attachments } = params;
+    const fbUser = await waitForAuthReady();
+    const senderId = fbUser?.uid || sender.id;
     const messagesCol = collection(db, 'personalChats', chatId, 'messages');
     const newDocRef = doc(messagesCol);
     const messageId = newDocRef.id;
 
-    const messageType = params.type || (attachments?.length ? (attachments[0].fileType === 'image' ? 'image' : attachments[0].fileType === 'audio' ? 'voice' : 'file') : 'text');
+    const messageType =
+      params.type ||
+      (attachments?.length
+        ? attachments[0].fileType === 'image'
+          ? 'image'
+          : attachments[0].fileType === 'audio'
+          ? 'voice'
+          : 'file'
+        : 'text');
     const now = new Date().toISOString();
 
-    const cleanAttachments = (attachments || []).map(att => ({
+    const cleanAttachments = (attachments || []).map((att) => ({
       id: att.id || `att-${Date.now()}`,
       fileName: att.fileName || 'Attachment',
       fileType: att.fileType || 'file',
@@ -488,17 +536,40 @@ class PersonalChatService {
       ...(att.stickerMeta ? { stickerMeta: att.stickerMeta } : {}),
     }));
 
-    // Authoritative Firebase Auth UID for Firestore security rules
-    const senderId = auth.currentUser?.uid || sender.id;
     const recipientId = recipient.id;
-    const participantIds = params.participantIds && params.participantIds.length > 0
-      ? params.participantIds
-      : [senderId, recipientId].sort();
+    const baseParticipants =
+      params.participantIds && params.participantIds.length > 0
+        ? params.participantIds
+        : [senderId, recipientId].filter((id) => Boolean(id) && id !== 'group');
+    const participantIds = Array.from(new Set([...baseParticipants, senderId])).sort();
+
+    const firstAtt = attachments?.[0];
+    const summaryText = text.trim()
+      ? text.trim()
+      : firstAtt?.fileType === 'sticker'
+      ? `🎭 ${firstAtt.stickerMeta?.caption || 'Sticker'}`
+      : firstAtt?.fileType === 'video'
+      ? '🎥 Video'
+      : messageType === 'image'
+      ? '📷 Photo'
+      : messageType === 'voice'
+      ? '🎤 Voice message'
+      : '📎 File attachment';
+
+    const chatDocRef = doc(db, 'personalChats', chatId);
+
+    // Ensure parent conversation document exists before writing message subcollection
+    const unreadInit: Record<string, number> = { [senderId]: 0 };
+    participantIds.forEach((pid) => {
+      if (pid !== senderId && pid !== 'group') {
+        unreadInit[pid] = 1;
+      }
+    });
 
     const newMsgData: Record<string, any> = {
       id: messageId,
       chatId,
-      familyId: familyId || '',
+      familyId: familyId || 'direct',
       participantIds,
       senderId,
       senderName: sender.name || sender.fullName || 'Family Member',
@@ -517,43 +588,7 @@ class PersonalChatService {
 
     const cleanMsgPayload = sanitizeFirestorePayload(newMsgData);
 
-    // Save to local cache immediately so it persists across refreshes instantly
-    try {
-      const cacheKey = `familyhub_pchat_${chatId}`;
-      const existing = localStorage.getItem(cacheKey);
-      const list = existing ? JSON.parse(existing) : [];
-      if (Array.isArray(list)) {
-        list.push({
-          ...cleanMsgPayload,
-          attachments: cleanAttachments,
-        });
-        localStorage.setItem(cacheKey, JSON.stringify(list));
-      }
-    } catch {}
-
-    // 1. Commit the message document directly to Firestore subcollection
-    try {
-      await setDoc(newDocRef, cleanMsgPayload);
-    } catch (setErr) {
-      console.warn("Could not save to firestore, stored locally:", setErr);
-    }
-
-    // 2. Update parent conversation summary document asynchronously/resiliently
-    const firstAtt = attachments?.[0];
-    const summaryText = text.trim()
-      ? text.trim()
-      : firstAtt?.fileType === 'sticker'
-      ? `🎭 ${firstAtt.stickerMeta?.caption || 'Sticker'}`
-      : firstAtt?.fileType === 'video'
-      ? '🎥 Video'
-      : messageType === 'image'
-      ? '📷 Photo'
-      : messageType === 'voice'
-      ? '🎤 Voice message'
-      : '📎 File attachment';
-
-    const chatDocRef = doc(db, 'personalChats', chatId);
-
+    // 1. Update or bootstrap parent conversation summary document
     try {
       const updatePayload: Record<string, any> = {
         lastMessage: summaryText,
@@ -569,82 +604,114 @@ class PersonalChatService {
         }
       });
       await updateDoc(chatDocRef, updatePayload);
-    } catch (_updateErr) {
-      // Document may not exist yet or need merge creation
-      try {
-        await setDoc(chatDocRef, sanitizeFirestorePayload({
+    } catch {
+      await setDoc(
+        chatDocRef,
+        sanitizeFirestorePayload({
           id: chatId,
-          familyId: familyId || '',
+          familyId: familyId || 'direct',
           participantIds,
           lastMessage: summaryText,
           lastMessageAt: now,
           lastMessageSenderId: senderId,
           lastMessageType: messageType,
-          unreadCounts: {
-            [recipientId]: 1,
-            [senderId]: 0,
-          },
+          unreadCounts: unreadInit,
           participantDetails: {
             [senderId]: {
               id: senderId,
               name: sender.name || sender.fullName || 'You',
               avatar: sender.avatar || sender.profileImage || '',
             },
-            [recipientId]: {
-              id: recipientId,
-              name: recipient.name || 'Family Member',
-              avatar: '',
-            },
+            ...(recipientId && recipientId !== 'group'
+              ? {
+                  [recipientId]: {
+                    id: recipientId,
+                    name: recipient.name || 'Family Member',
+                    avatar: '',
+                  },
+                }
+              : {}),
           },
           createdAt: now,
           updatedAt: now,
-        }), { merge: true });
-      } catch (createErr) {
-        console.warn("Personal chat parent document update notice (non-fatal):", createErr);
+        }),
+        { merge: true }
+      );
+    }
+
+    // 2. Commit message document to Firestore (surface errors if online rather than silently faking!)
+    try {
+      await setDoc(newDocRef, cleanMsgPayload);
+    } catch (setErr) {
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        throw setErr;
       }
     }
 
-    // Trigger in-app notification for the recipient asynchronously
-    this.sendPersonalMessageNotification({
-      familyId,
-      chatId,
-      sender,
-      recipientId,
-      previewText: summaryText,
+    // Cache locally for instant reload
+    try {
+      const cacheKey = `familyhub_pchat_${chatId}`;
+      const existing = localStorage.getItem(cacheKey);
+      const list = existing ? JSON.parse(existing) : [];
+      if (Array.isArray(list)) {
+        list.push({
+          ...cleanMsgPayload,
+          attachments: cleanAttachments,
+        });
+        localStorage.setItem(cacheKey, JSON.stringify(list));
+      }
+    } catch {}
+
+    // Trigger in-app notifications for recipient(s) asynchronously (supports both 1:1 & personal groups)
+    const notifyTargets = participantIds.filter((pid) => pid && pid !== senderId && pid !== 'group');
+    notifyTargets.forEach((targetUid) => {
+      this.sendPersonalMessageNotification({
+        familyId,
+        chatId,
+        sender,
+        recipientId: targetUid,
+        previewText: summaryText,
+      });
     });
 
     return messageId;
   }
 
   /**
-   * Marks unread messages in a personal chat as read by current user.
+   * Marks unread messages in a personal or private group chat as read by current user.
    */
   async markChatAsRead(chatId: string, currentUserId: string): Promise<void> {
-    if (!chatId || !currentUserId) return;
+    const uid = auth.currentUser?.uid || currentUserId;
+    if (!chatId || !uid) return;
     try {
       const chatDocRef = doc(db, 'personalChats', chatId);
       await updateDoc(chatDocRef, {
-        [`unreadCounts.${currentUserId}`]: 0,
-      });
+        [`unreadCounts.${uid}`]: 0,
+      }).catch(() => {});
 
-      // Update recent unread messages where current user is recipient
+      // Single-field query (no composite index needed) + works for both 1:1 and group chats
       const messagesCol = collection(db, 'personalChats', chatId, 'messages');
       const unreadQ = query(
         messagesCol,
-        where('recipientId', '==', currentUserId),
         where('status', '==', 'sent'),
         limit(50)
       );
 
       const snap = await getDocs(unreadQ);
-      if (!snap.empty) {
+      const toMark = snap.docs.filter((d) => {
+        const data = d.data();
+        const readBy: string[] = Array.isArray(data.readBy) ? data.readBy : [];
+        return data.senderId !== uid && !readBy.includes(uid);
+      });
+
+      if (toMark.length > 0) {
         const batch = writeBatch(db);
         const now = new Date().toISOString();
-        snap.forEach((d) => {
+        toMark.forEach((d) => {
           batch.update(d.ref, {
             status: 'read',
             readAt: now,
-            readBy: arrayUnion(currentUserId),
+            readBy: arrayUnion(uid),
           });
         });
         await batch.commit();
@@ -828,7 +895,8 @@ class PersonalChatService {
    * Deletes/hides a message only for the current user ("Delete for Me").
    */
   async deletePersonalMessageForMe(chatId: string, messageId: string, userId: string): Promise<void> {
-    if (!chatId || !messageId || !userId) return;
+    const uid = auth.currentUser?.uid || userId;
+    if (!chatId || !messageId || !uid) return;
 
     // Update local cache
     try {
@@ -838,7 +906,7 @@ class PersonalChatService {
         const list = JSON.parse(existing);
         if (Array.isArray(list)) {
           const updated = list.map((m: PersonalMessage) =>
-            m.id === messageId ? { ...m, deletedFor: [...(m.deletedFor || []), userId] } : m
+            m.id === messageId ? { ...m, deletedFor: [...(m.deletedFor || []), uid] } : m
           );
           localStorage.setItem(cacheKey, JSON.stringify(updated));
         }
@@ -848,7 +916,7 @@ class PersonalChatService {
     const msgDocRef = doc(db, 'personalChats', chatId, 'messages', messageId);
     try {
       await updateDoc(msgDocRef, {
-        deletedFor: arrayUnion(userId),
+        deletedFor: arrayUnion(uid),
       });
     } catch (err) {
       console.warn('Could not persist personal deleteForMe:', err);
@@ -891,17 +959,18 @@ class PersonalChatService {
    * Clears conversation history ONLY for the current user ("Clear for Me").
    */
   async clearPersonalChatForMe(chatId: string, currentUserId: string): Promise<string> {
+    const uid = auth.currentUser?.uid || currentUserId;
     const now = new Date().toISOString();
     try {
-      localStorage.setItem(`familyhub_pchat_cleared_${chatId}_${currentUserId}`, now);
+      localStorage.setItem(`familyhub_pchat_cleared_${chatId}_${uid}`, now);
     } catch {}
 
-    if (chatId && currentUserId) {
+    if (chatId && uid) {
       const chatDocRef = doc(db, 'personalChats', chatId);
       try {
         await updateDoc(chatDocRef, {
-          [`clearedAtByUser.${currentUserId}`]: now,
-          [`unreadCounts.${currentUserId}`]: 0,
+          [`clearedAtByUser.${uid}`]: now,
+          [`unreadCounts.${uid}`]: 0,
         });
       } catch (err) {
         console.warn('Could not persist clearPersonalChatForMe:', err);
@@ -911,9 +980,10 @@ class PersonalChatService {
   }
 
   getLocalClearedAt(chatId: string, userId: string): string | null {
-    if (!chatId || !userId) return null;
+    const uid = auth.currentUser?.uid || userId;
+    if (!chatId || !uid) return null;
     try {
-      return localStorage.getItem(`familyhub_pchat_cleared_${chatId}_${userId}`);
+      return localStorage.getItem(`familyhub_pchat_cleared_${chatId}_${uid}`);
     } catch {
       return null;
     }
@@ -924,6 +994,7 @@ class PersonalChatService {
    */
   async clearPersonalChatMessages(chatId: string, currentUserId: string): Promise<void> {
     if (!chatId) return;
+    const uid = auth.currentUser?.uid || currentUserId;
     try {
       localStorage.removeItem(`familyhub_pchat_${chatId}`);
     } catch {}
@@ -938,7 +1009,7 @@ class PersonalChatService {
       batch.update(chatDocRef, {
         lastMessage: 'Conversation history cleared',
         lastMessageAt: new Date().toISOString(),
-        [`unreadCounts.${currentUserId}`]: 0,
+        [`unreadCounts.${uid}`]: 0,
         updatedAt: new Date().toISOString(),
       });
 
@@ -953,13 +1024,14 @@ class PersonalChatService {
    * Updates typing indicator in personal chat with automatic expiration.
    */
   async setPersonalTyping(chatId: string, currentUser: User, isTyping: boolean): Promise<void> {
-    if (!chatId || !currentUser?.id) return;
-    const typingDocRef = doc(db, 'personalChats', chatId, 'typing', currentUser.id);
+    const uid = auth.currentUser?.uid || currentUser?.id;
+    if (!chatId || !uid) return;
+    const typingDocRef = doc(db, 'personalChats', chatId, 'typing', uid);
 
     try {
       if (isTyping) {
         await setDoc(typingDocRef, {
-          userId: currentUser.id,
+          userId: uid,
           userName: currentUser.name || 'Member',
           isTyping: true,
           updatedAt: serverTimestamp(),
@@ -980,13 +1052,14 @@ class PersonalChatService {
    * Cleans up automatically on tab switch or navigation.
    */
   async setPersonalInChatPresence(chatId: string, currentUser: User, inChat: boolean): Promise<void> {
-    if (!chatId || !currentUser?.id) return;
-    const typingDocRef = doc(db, 'personalChats', chatId, 'typing', currentUser.id);
+    const uid = auth.currentUser?.uid || currentUser?.id;
+    if (!chatId || !uid) return;
+    const typingDocRef = doc(db, 'personalChats', chatId, 'typing', uid);
 
     try {
       if (inChat) {
         await setDoc(typingDocRef, {
-          userId: currentUser.id,
+          userId: uid,
           userName: currentUser.name || 'Member',
           inChat: true,
           updatedAt: serverTimestamp(),
@@ -1080,16 +1153,17 @@ class PersonalChatService {
     userId: string,
     updates: Partial<ChatItemPreference>
   ): Promise<void> {
-    if (!chatId || !userId) return;
+    const uid = auth.currentUser?.uid || userId;
+    if (!chatId || !uid) return;
     const chatDocRef = doc(db, 'personalChats', chatId);
     const payload: Record<string, any> = {};
     Object.entries(updates).forEach(([key, val]) => {
       if (val !== undefined) {
-        payload[`chatPreferences.${userId}.${key}`] = val;
+        payload[`chatPreferences.${uid}.${key}`] = val;
       }
     });
     if (updates.markedUnread === false) {
-      payload[`unreadCounts.${userId}`] = 0;
+      payload[`unreadCounts.${uid}`] = 0;
     }
     try {
       await updateDoc(chatDocRef, payload);
@@ -1145,7 +1219,8 @@ class PersonalChatService {
   }
 
   /**
-   * Searches registered FamilyHub users by phone number, email, or name.
+   * Searches registered FamilyHub users via privacy-safe exact email/phone lookup docs
+   * and bounded public display-name directory queries (never scans /users PII).
    */
   async findUsersByPhoneOrEmail(queryStr: string, currentUserId: string): Promise<User[]> {
     const trimmed = queryStr.trim();
@@ -1155,28 +1230,113 @@ class PersonalChatService {
 
     const resultsMap = new Map<string, User>();
 
+    const mergeFoundUser = (uid: string, patch: Partial<User>) => {
+      if (!uid || uid === currentUserId) return;
+      const existing = resultsMap.get(uid);
+      if (existing) {
+        resultsMap.set(uid, {
+          ...existing,
+          ...patch,
+          email: patch.email || existing.email || '',
+          phone: patch.phone || existing.phone,
+        });
+      } else {
+        const displayName = patch.name || patch.fullName || 'FamilyHub User';
+        resultsMap.set(uid, {
+          id: uid,
+          name: displayName,
+          fullName: displayName,
+          email: patch.email || '',
+          phone: patch.phone,
+          avatar: patch.avatar || '',
+          status: 'offline',
+          createdAt: patch.createdAt || '',
+        });
+      }
+    };
+
     try {
-      const usersSnap = await getDocs(query(collection(db, 'users'), limit(250)));
-      usersSnap.forEach((docSnap) => {
-        const u = { ...(docSnap.data() as User), id: docSnap.id };
-        if (u.id === currentUserId) return;
+      const lookupTasks: Promise<void>[] = [];
 
-        const uEmail = (u.email || u.emailLower || '').toLowerCase();
-        const uName = (u.name || u.fullName || '').toLowerCase();
-        const uPhone = u.phone || u.phoneNormalized || '';
-
-        const emailMatch = Boolean(uEmail && uEmail.includes(lower));
-        const nameMatch = Boolean(uName && uName.includes(lower));
-        const phoneMatch = Boolean(
-          digits.length >= 4 &&
-            uPhone &&
-            (this.normalizePhone(uPhone).includes(digits) || this.phoneNumbersMatch(uPhone, digits))
+      // 1. Exact email lookup when input resembles an email
+      if (lower.includes('@') && !lower.includes('/')) {
+        lookupTasks.push(
+          getDoc(doc(db, 'userLookupByEmail', lower))
+            .then((snap) => {
+              if (snap.exists()) {
+                const data = snap.data() as { uid?: string; displayName?: string; avatar?: string; updatedAt?: string };
+                if (data.uid) {
+                  mergeFoundUser(data.uid, {
+                    name: data.displayName || 'FamilyHub User',
+                    fullName: data.displayName || 'FamilyHub User',
+                    email: lower,
+                    avatar: data.avatar || '',
+                    createdAt: data.updatedAt || '',
+                  });
+                }
+              }
+            })
+            .catch(() => {})
         );
+      }
 
-        if (emailMatch || nameMatch || phoneMatch) {
-          resultsMap.set(u.id, u);
+      // 2. Exact phone lookup(s) when input has 7-15 digits
+      if (/^[0-9]{7,15}$/.test(digits)) {
+        const phoneKeys = new Set<string>([digits]);
+        if (digits.length > 10) {
+          const tail10 = digits.slice(-10);
+          if (/^[0-9]{10}$/.test(tail10)) phoneKeys.add(tail10);
         }
-      });
+        for (const phoneKey of phoneKeys) {
+          lookupTasks.push(
+            getDoc(doc(db, 'userLookupByPhone', phoneKey))
+              .then((snap) => {
+                if (snap.exists()) {
+                  const data = snap.data() as { uid?: string; displayName?: string; avatar?: string; updatedAt?: string };
+                  if (data.uid) {
+                    mergeFoundUser(data.uid, {
+                      name: data.displayName || 'FamilyHub User',
+                      fullName: data.displayName || 'FamilyHub User',
+                      phone: trimmed,
+                      avatar: data.avatar || '',
+                      createdAt: data.updatedAt || '',
+                    });
+                  }
+                }
+              })
+              .catch(() => {})
+          );
+        }
+      }
+
+      // 3. Bounded display-name prefix query on /userDirectory (rules require limit <= 30)
+      if (!lower.includes('@') && digits.length < 7) {
+        lookupTasks.push(
+          getDocs(
+            query(
+              collection(db, 'userDirectory'),
+              where('nameLower', '>=', lower),
+              where('nameLower', '<=', `${lower}\uf8ff`),
+              limit(25)
+            )
+          )
+            .then((dirSnap) => {
+              dirSnap.forEach((docSnap) => {
+                const d = docSnap.data() as { id?: string; name?: string; avatar?: string; updatedAt?: string };
+                const uid = d.id || docSnap.id;
+                mergeFoundUser(uid, {
+                  name: d.name || 'FamilyHub User',
+                  fullName: d.name || 'FamilyHub User',
+                  avatar: d.avatar || '',
+                  createdAt: d.updatedAt || '',
+                });
+              });
+            })
+            .catch(() => {})
+        );
+      }
+
+      await Promise.allSettled(lookupTasks);
     } catch (err) {
       console.warn('User directory search notice:', err);
     }
@@ -1186,7 +1346,7 @@ class PersonalChatService {
 
   /**
    * Matches a list of device contacts (from Contact Picker API or .vcf import)
-   * against registered FamilyHub users by email and phone number.
+   * against registered FamilyHub users via exact email & phone lookup indexes.
    */
   async matchDeviceContacts(
     contacts: Array<{ name: string; phones: string[]; emails: string[] }>,
@@ -1195,15 +1355,80 @@ class PersonalChatService {
     matched: Array<{ contactName: string; user: User }>;
     unmatched: Array<{ name: string; phone?: string; email?: string }>;
   }> {
-    const allUsers: User[] = [];
+    const emailMap = new Map<string, User>();
+    const phoneMap = new Map<string, User>();
+
+    const emailKeys = new Set<string>();
+    const phoneKeys = new Set<string>();
+
+    for (const c of contacts) {
+      for (const rawEmail of c.emails) {
+        const emailKey = rawEmail.trim().toLowerCase();
+        if (emailKey && emailKey.includes('@') && !emailKey.includes('/')) {
+          emailKeys.add(emailKey);
+        }
+      }
+      for (const rawPhone of c.phones) {
+        const digits = this.normalizePhone(rawPhone);
+        if (/^[0-9]{7,15}$/.test(digits)) {
+          phoneKeys.add(digits);
+          if (digits.length > 10) {
+            const tail10 = digits.slice(-10);
+            if (/^[0-9]{10}$/.test(tail10)) phoneKeys.add(tail10);
+          }
+        }
+      }
+    }
+
+    const fetchInBatches = async <T>(items: T[], batchSize: number, runner: (item: T) => Promise<void>) => {
+      for (let i = 0; i < items.length; i += batchSize) {
+        await Promise.allSettled(items.slice(i, i + batchSize).map(runner));
+      }
+    };
+
     try {
-      const usersSnap = await getDocs(query(collection(db, 'users'), limit(300)));
-      usersSnap.forEach((docSnap) => {
-        const u = { ...(docSnap.data() as User), id: docSnap.id };
-        if (u.id !== currentUserId) allUsers.push(u);
+      await fetchInBatches(Array.from(emailKeys), 25, async (emailKey) => {
+        try {
+          const snap = await getDoc(doc(db, 'userLookupByEmail', emailKey));
+          if (!snap.exists()) return;
+          const data = snap.data() as { uid?: string; displayName?: string; avatar?: string; updatedAt?: string };
+          if (!data.uid || data.uid === currentUserId) return;
+          emailMap.set(emailKey, {
+            id: data.uid,
+            name: data.displayName || 'FamilyHub User',
+            fullName: data.displayName || 'FamilyHub User',
+            email: emailKey,
+            avatar: data.avatar || '',
+            status: 'offline',
+            createdAt: data.updatedAt || '',
+          });
+        } catch {
+          // Ignore individual lookup denial/error
+        }
+      });
+
+      await fetchInBatches(Array.from(phoneKeys), 25, async (phoneKey) => {
+        try {
+          const snap = await getDoc(doc(db, 'userLookupByPhone', phoneKey));
+          if (!snap.exists()) return;
+          const data = snap.data() as { uid?: string; displayName?: string; avatar?: string; updatedAt?: string };
+          if (!data.uid || data.uid === currentUserId) return;
+          phoneMap.set(phoneKey, {
+            id: data.uid,
+            name: data.displayName || 'FamilyHub User',
+            fullName: data.displayName || 'FamilyHub User',
+            email: '',
+            phone: phoneKey,
+            avatar: data.avatar || '',
+            status: 'offline',
+            createdAt: data.updatedAt || '',
+          });
+        } catch {
+          // Ignore individual lookup denial/error
+        }
       });
     } catch (err) {
-      console.warn('Could not query users for contact matching:', err);
+      console.warn('Could not query lookup indexes for contact matching:', err);
     }
 
     const matched: Array<{ contactName: string; user: User }> = [];
@@ -1211,14 +1436,27 @@ class PersonalChatService {
     const unmatched: Array<{ name: string; phone?: string; email?: string }> = [];
 
     for (const c of contacts) {
-      const contactEmails = c.emails.map((e) => e.trim().toLowerCase()).filter(Boolean);
-      const foundUser = allUsers.find((u) => {
-        const uEmail = (u.email || u.emailLower || '').toLowerCase();
-        if (uEmail && contactEmails.includes(uEmail)) return true;
-        const uPhone = u.phone || u.phoneNormalized;
-        if (uPhone && c.phones.some((p) => this.phoneNumbersMatch(uPhone, p))) return true;
-        return false;
-      });
+      let foundUser: User | undefined;
+
+      for (const rawEmail of c.emails) {
+        const emailKey = rawEmail.trim().toLowerCase();
+        if (emailKey && emailMap.has(emailKey)) {
+          foundUser = emailMap.get(emailKey);
+          break;
+        }
+      }
+
+      if (!foundUser) {
+        for (const rawPhone of c.phones) {
+          const digits = this.normalizePhone(rawPhone);
+          const tail10 = digits.length > 10 ? digits.slice(-10) : '';
+          const hit = (digits && phoneMap.get(digits)) || (tail10 && phoneMap.get(tail10));
+          if (hit) {
+            foundUser = { ...hit, phone: rawPhone.trim() || hit.phone };
+            break;
+          }
+        }
+      }
 
       if (foundUser) {
         if (!seenUserIds.has(foundUser.id)) {
@@ -1250,10 +1488,10 @@ class PersonalChatService {
     if (!params.recipientId || params.recipientId === 'group') return;
     try {
       const notifRef = doc(collection(db, 'notifications'));
-      const notif: AppNotification = sanitizeFirestorePayload({
+      const notif: Record<string, any> = {
         id: notifRef.id,
         recipientUserId: params.recipientId,
-        familyId: params.familyId && params.familyId !== 'direct' ? params.familyId : undefined,
+        familyId: params.familyId && params.familyId !== 'direct' ? params.familyId : null,
         type: 'new_message',
         title: `💬 ${params.sender.name || 'Private Message'}`,
         message: params.previewText.slice(0, 100),
@@ -1261,11 +1499,126 @@ class PersonalChatService {
         relatedEntityId: params.chatId,
         createdAt: new Date().toISOString(),
         readAt: null,
-      }) as AppNotification;
+      };
       await setDoc(notifRef, notif);
     } catch (err) {
       console.warn('Could not send personal message notification:', err);
     }
+  }
+
+  // ============================================================
+  // Custom Contact Aliases (User-defined saved names in Chat Profile Info)
+  // ============================================================
+
+  getContactAliases(userId: string): Record<string, string> {
+    if (!userId || typeof localStorage === 'undefined') return {};
+    try {
+      const raw = localStorage.getItem(`familyhub_contact_aliases_${userId}`);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  async loadContactAliases(userId: string): Promise<Record<string, string>> {
+    const uid = auth.currentUser?.uid || userId;
+    if (!uid) return {};
+    const cached = this.getContactAliases(uid);
+    try {
+      const [privSnap, legacySnap] = await Promise.all([
+        getDoc(doc(db, 'users', uid, 'private', 'preferences')),
+        getDoc(doc(db, 'users', uid)).catch(() => null),
+      ]);
+
+      const privAliases = privSnap.exists() ? privSnap.data()?.contactAliases : undefined;
+      const legacyAliases = legacySnap && legacySnap.exists() ? legacySnap.data()?.contactAliases : undefined;
+
+      if (
+        (privAliases && typeof privAliases === 'object') ||
+        (legacyAliases && typeof legacyAliases === 'object')
+      ) {
+        const merged = {
+          ...cached,
+          ...(legacyAliases && typeof legacyAliases === 'object' ? legacyAliases : {}),
+          ...(privAliases && typeof privAliases === 'object' ? privAliases : {}),
+        };
+        // Auto-migrate legacy users/{uid}.contactAliases into users/{uid}/private/preferences
+        if (legacyAliases && typeof legacyAliases === 'object' && (!privSnap.exists() || !privAliases)) {
+          setDoc(
+            doc(db, 'users', uid, 'private', 'preferences'),
+            {
+              contactAliases: merged,
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+        try {
+          localStorage.setItem(`familyhub_contact_aliases_${uid}`, JSON.stringify(merged));
+        } catch {}
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('familyhub:aliases-updated'));
+        }
+        return merged;
+      }
+    } catch (err) {
+      console.warn('Could not load contact aliases:', err);
+    }
+    return cached;
+  }
+
+  async setContactAlias(
+    userId: string,
+    targetUserId: string,
+    customName: string
+  ): Promise<Record<string, string>> {
+    const uid = auth.currentUser?.uid || userId;
+    if (!uid || !targetUserId) return {};
+
+    const trimmed = customName.trim();
+    const current = { ...this.getContactAliases(uid) };
+    if (trimmed) {
+      current[targetUserId] = trimmed;
+    } else {
+      delete current[targetUserId];
+    }
+
+    try {
+      localStorage.setItem(`familyhub_contact_aliases_${uid}`, JSON.stringify(current));
+    } catch {}
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('familyhub:aliases-updated', { detail: { targetUserId, customName: trimmed } })
+      );
+    }
+
+    try {
+      await setDoc(
+        doc(db, 'users', uid, 'private', 'preferences'),
+        {
+          contactAliases: current,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.warn('Could not persist contact alias to Firestore:', err);
+    }
+
+    return current;
+  }
+
+  resolveContactName(
+    aliases: Record<string, string> | undefined,
+    targetUserId: string | undefined,
+    fallbackName: string
+  ): string {
+    if (targetUserId && aliases && aliases[targetUserId]?.trim()) {
+      return aliases[targetUserId].trim();
+    }
+    return fallbackName;
   }
 }
 

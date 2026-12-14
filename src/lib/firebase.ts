@@ -1,6 +1,13 @@
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
-import { getAuth, Auth, setPersistence, browserLocalPersistence } from 'firebase/auth';
-import { initializeFirestore, Firestore, doc, getDoc } from 'firebase/firestore';
+import {
+  getAuth,
+  Auth,
+  setPersistence,
+  browserLocalPersistence,
+  onAuthStateChanged,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import { initializeFirestore, Firestore, doc, getDoc, getDocFromServer } from 'firebase/firestore';
 import { getStorage, FirebaseStorage } from 'firebase/storage';
 
 // Safely load optional fallback config if present in local workspace without breaking builds if absent
@@ -79,13 +86,105 @@ setPersistence(auth, browserLocalPersistence).catch((err) => {
   console.warn("Could not set Auth persistence:", err);
 });
 
+/**
+ * Waits until Firebase Auth finishes restoring its persistent session (so auth.currentUser / request.auth is ready).
+ */
+export async function waitForAuthReady(timeoutMs = 5000): Promise<FirebaseUser | null> {
+  if (auth.currentUser) return auth.currentUser;
+
+  try {
+    if (typeof (auth as any).authStateReady === 'function') {
+      await Promise.race([
+        (auth as any).authStateReady(),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
+      if (auth.currentUser) return auth.currentUser;
+    }
+  } catch {
+    // Fallback to listener below
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (u: FirebaseUser | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        unsub();
+      } catch {}
+      resolve(u);
+    };
+
+    const timer = setTimeout(() => finish(auth.currentUser), Math.min(timeoutMs, 1500));
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      finish(fbUser);
+    });
+  });
+}
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid ?? null,
+      email: auth.currentUser?.email ?? null,
+      emailVerified: auth.currentUser?.emailVerified ?? null,
+      isAnonymous: auth.currentUser?.isAnonymous ?? null,
+      tenantId: auth.currentUser?.tenantId ?? null,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error:', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
 // Test connection helper
 export async function testConnection(): Promise<boolean> {
   try {
-    await getDoc(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error: any) {
-    // Permission or not-found error implies the server responded!
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+      return false;
+    }
     return true;
   }
 }

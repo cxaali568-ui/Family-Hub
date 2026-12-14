@@ -8,7 +8,6 @@ import {
   query,
   orderBy,
   onSnapshot,
-  addDoc,
 } from 'firebase/firestore';
 import {
   ref,
@@ -192,8 +191,9 @@ class NoteService {
     if (note.assignedToMemberId && note.assignedToMemberId !== currentUser.id) {
       try {
         const notifCol = collection(db, 'notifications');
-        await addDoc(notifCol, {
-          id: `notif_assign_${note.id}_${Date.now()}`,
+        const notifRef = doc(notifCol);
+        await setDoc(notifRef, {
+          id: notifRef.id,
           recipientUserId: note.assignedToMemberId,
           familyId,
           type: note.type === 'urgent' ? 'urgent_need' : 'note_assigned',
@@ -215,8 +215,9 @@ class NoteService {
         const notifCol = collection(db, 'notifications');
         for (const member of familyMembers) {
           if (member.userId !== currentUser.id && member.userId !== note.assignedToMemberId) {
-            await addDoc(notifCol, {
-              id: `notif_note_${note.id}_${member.userId}_${Date.now()}`,
+            const notifRef = doc(notifCol);
+            await setDoc(notifRef, {
+              id: notifRef.id,
               recipientUserId: member.userId,
               familyId,
               type: note.type === 'urgent' ? 'urgent_need' : 'note_assigned',

@@ -616,29 +616,32 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
                 <Sparkles className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
               </button>
 
-              {/* 4. Paperclip Attachment Inside Input Pill */}
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isUploading}
-                className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
-                title="Attach file, photo or video"
-                aria-label="Attach file"
-              >
-                <Paperclip className="w-5 h-5 -rotate-45" />
-              </button>
+              {/* 4. Paperclip Attachment & Camera Inside Input Pill (hidden while typing so box stays clean) */}
+              {text.length === 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isUploading}
+                    className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                    title="Attach file, photo or video"
+                    aria-label="Attach file"
+                  >
+                    <Paperclip className="w-5 h-5 -rotate-45" />
+                  </button>
 
-              {/* 5. Camera Inside Input Pill */}
-              <button
-                type="button"
-                onClick={() => setShowDirectCamera(true)}
-                disabled={isUploading}
-                className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
-                title="Camera: Snap photo or record video"
-                aria-label="Open camera"
-              >
-                <Camera className="w-5 h-5" />
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowDirectCamera(true)}
+                    disabled={isUploading}
+                    className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                    title="Camera: Snap photo or record video"
+                    aria-label="Open camera"
+                  >
+                    <Camera className="w-5 h-5" />
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Outside Right Circular Green Action Button: Mic (when empty) or Send (when typing) */}

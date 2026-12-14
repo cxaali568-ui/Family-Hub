@@ -66,7 +66,7 @@ export const FamilyMembersView: React.FC<{ initialTab?: 'members' | 'children' |
     updateMemberRole,
     removeMember,
   } = useFamily();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, authReady } = useAuth();
   const { showError, showSuccess } = useToast();
 
   // User Profile Modal for editing logged-in user's own profile photo & details
@@ -153,7 +153,7 @@ export const FamilyMembersView: React.FC<{ initialTab?: 'members' | 'children' |
 
   // Subscribe to Member Profiles
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
 
     if (currentUser) {
       memberProfileService.ensureOwnerProfile(currentFamily.id, currentUser, familyRole || 'owner');
@@ -169,11 +169,11 @@ export const FamilyMembersView: React.FC<{ initialTab?: 'members' | 'children' |
     );
 
     return () => unsubProfiles();
-  }, [currentFamily?.id, currentUser?.id]);
+  }, [authReady, currentFamily?.id, currentUser?.id]);
 
   // Subscribe to Children
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
 
     setLoadingChildren(true);
     const unsubChildren = childService.subscribeChildren(
@@ -185,7 +185,7 @@ export const FamilyMembersView: React.FC<{ initialTab?: 'members' | 'children' |
     );
 
     return () => unsubChildren();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   // Filtered & Sorted Members
   const filteredMembers = useMemo(() => {

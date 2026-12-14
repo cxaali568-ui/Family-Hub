@@ -64,7 +64,7 @@ const MONTH_NAMES = [
 
 export const FamilyBillsView: React.FC = () => {
   const { currentFamily, familyPermissions } = useFamily();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, authReady } = useAuth();
 
   // Active Month & Year
   const today = new Date();
@@ -115,7 +115,7 @@ export const FamilyBillsView: React.FC = () => {
 
   // 1. Ensure Default Bill Types & Subscribe
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     if (currentUser?.id) {
       billTypeService.ensureDefaultBillTypes(currentFamily.id, currentUser.id);
     }
@@ -123,11 +123,11 @@ export const FamilyBillsView: React.FC = () => {
       setBillTypes(types);
     });
     return () => unsub();
-  }, [currentFamily?.id, currentUser?.id]);
+  }, [authReady, currentFamily?.id, currentUser?.id]);
 
   // 2. Subscribe to Month Bills
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     setLoadingBills(true);
     setCurrentPage(1);
 
@@ -137,11 +137,11 @@ export const FamilyBillsView: React.FC = () => {
     });
 
     return () => unsub();
-  }, [currentFamily?.id, selectedMonthKey]);
+  }, [authReady, currentFamily?.id, selectedMonthKey]);
 
   // 3. Subscribe to All Active Bills (for overdue & upcoming across all months)
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsub = billService.subscribeAllActiveBills(currentFamily.id, (list) => {
       setAllActiveBills(list);
       // Background check for reminders
@@ -150,25 +150,25 @@ export const FamilyBillsView: React.FC = () => {
       }
     });
     return () => unsub();
-  }, [currentFamily?.id, currentUser?.id]);
+  }, [authReady, currentFamily?.id, currentUser?.id]);
 
   // 4. Subscribe to Recurring Templates
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsub = billTemplateService.subscribeTemplates(currentFamily.id, (tpls) => {
       setTemplates(tpls);
     });
     return () => unsub();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   // 5. Subscribe to Member Profiles (for Payer dropdown)
   useEffect(() => {
-    if (!currentFamily?.id) return;
+    if (!authReady || !currentFamily?.id) return;
     const unsub = memberProfileService.subscribeMemberProfiles(currentFamily.id, (mList) => {
       setMemberProfiles(mList);
     });
     return () => unsub();
-  }, [currentFamily?.id]);
+  }, [authReady, currentFamily?.id]);
 
   // Month navigation
   const handlePreviousMonth = () => {

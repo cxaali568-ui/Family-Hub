@@ -61,7 +61,7 @@ import {
 
 export const FamilyNotesDashboard: React.FC = () => {
   const { currentFamily, familyMembership, members: familyMembers } = useFamily();
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
 
   const familyId = currentFamily?.id || '';
 
@@ -107,7 +107,7 @@ export const FamilyNotesDashboard: React.FC = () => {
 
   // Real-time Subscriptions
   useEffect(() => {
-    if (!familyId) return;
+    if (!authReady || !familyId) return;
 
     setLoading(true);
 
@@ -144,7 +144,7 @@ export const FamilyNotesDashboard: React.FC = () => {
       unsubProfiles();
       unsubChildren();
     };
-  }, [familyId, user?.id]);
+  }, [authReady, familyId, user?.id]);
 
   // Sync selectedNote if live notes update
   useEffect(() => {

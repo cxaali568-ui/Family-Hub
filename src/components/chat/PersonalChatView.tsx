@@ -5,6 +5,7 @@ import { personalChatService } from '../../services/personalChatService';
 import { PersonalChat } from '../../types';
 import { PersonalConversationsList } from './PersonalConversationsList';
 import { PersonalConversationView } from './PersonalConversationView';
+import { auth } from '../../lib/firebase';
 
 interface PersonalChatViewProps {
   initialChat?: PersonalChat | null;
@@ -19,7 +20,8 @@ export const PersonalChatView: React.FC<PersonalChatViewProps> = ({
   onBackToFamilyGroup,
   onUnreadCountChange,
 }) => {
-  const { user } = useAuth();
+  const { user, authReady } = useAuth();
+  const myUid = auth.currentUser?.uid || user?.id || '';
   const { currentFamily } = useFamily();
 
   const [chats, setChats] = useState<PersonalChat[]>(initialChat ? [initialChat] : []);
@@ -46,7 +48,9 @@ export const PersonalChatView: React.FC<PersonalChatViewProps> = ({
 
   // Subscribe to real-time personal chats for current user in this family
   useEffect(() => {
-    if (!currentFamily?.id || !user?.id) {
+    const verifiedUid = auth.currentUser?.uid;
+    if (!authReady) return;
+    if (!currentFamily?.id || !verifiedUid) {
       setChats([]);
       setLoading(false);
       return;
@@ -55,7 +59,7 @@ export const PersonalChatView: React.FC<PersonalChatViewProps> = ({
     setLoading(true);
     const unsub = personalChatService.subscribeUserPersonalChats(
       currentFamily.id,
-      user.id,
+      verifiedUid,
       (liveChats) => {
         setChats(liveChats);
         setLoading(false);
@@ -69,7 +73,7 @@ export const PersonalChatView: React.FC<PersonalChatViewProps> = ({
 
         // Compute total unread across all personal chats
         const totalUnread = liveChats.reduce((sum, c) => {
-          return sum + (c.unreadCounts?.[user.id] || 0);
+          return sum + (c.unreadCounts?.[myUid] || 0);
         }, 0);
         if (onUnreadCountChange) onUnreadCountChange(totalUnread);
       },
@@ -77,7 +81,7 @@ export const PersonalChatView: React.FC<PersonalChatViewProps> = ({
     );
 
     return () => unsub();
-  }, [currentFamily?.id, user?.id, onUnreadCountChange]);
+  }, [authReady, currentFamily?.id, myUid, onUnreadCountChange]);
 
   const handleStartNewChatWithMember = (member: {
     id: string;

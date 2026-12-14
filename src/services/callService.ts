@@ -10,7 +10,7 @@ import {
   arrayUnion,
   arrayRemove,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db, waitForAuthReady } from '../lib/firebase';
 import {
   CallSession,
   CallType,
@@ -158,21 +158,35 @@ export const callService = {
     participantDetails: Record<string, CallParticipantInfo>;
     offer?: { type: string; sdp: string };
   }): Promise<CallSession> {
+    const fbUser = await waitForAuthReady();
+    if (!fbUser?.uid) {
+      throw new Error('Authentication session not ready. Please refresh or sign in again to place calls.');
+    }
+
+    const authoritativeCallerId = fbUser.uid;
     const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const now = new Date().toISOString();
 
+    const sanitizedCalleeIds = Array.from(
+      new Set(params.calleeIds.filter((id) => Boolean(id) && id !== authoritativeCallerId))
+    ).slice(0, 50);
+
+    if (sanitizedCalleeIds.length === 0) {
+      throw new Error('No eligible call recipients selected.');
+    }
+
     const session: CallSession = sanitize({
       id: callId,
-      familyId: params.familyId,
+      familyId: params.familyId || 'direct',
       chatId: params.chatId,
       chatName: params.chatName,
       isGroup: params.isGroup,
       type: params.type,
-      callerId: params.caller.id,
-      callerName: params.caller.name,
+      callerId: authoritativeCallerId,
+      callerName: params.caller.name || fbUser.displayName || 'Family Member',
       callerAvatar: params.caller.avatar || '',
-      calleeIds: params.calleeIds.slice(0, 50),
-      activeParticipantIds: [params.caller.id],
+      calleeIds: sanitizedCalleeIds,
+      activeParticipantIds: [authoritativeCallerId],
       participantDetails: params.participantDetails,
       status: 'ringing',
       ...(params.offer ? { offer: params.offer } : {}),
@@ -197,13 +211,15 @@ export const callService = {
     participantInfo: CallParticipantInfo,
     answer?: { type: string; sdp: string }
   ): Promise<void> {
+    const fbUser = await waitForAuthReady();
+    const uid = fbUser?.uid || userId;
     const now = new Date().toISOString();
     const updates: Record<string, any> = {
       status: 'active',
       startedAt: now,
       updatedAt: now,
-      activeParticipantIds: arrayUnion(userId),
-      [`participantDetails.${userId}`]: sanitize({ ...participantInfo, joinedAt: now }),
+      activeParticipantIds: arrayUnion(uid),
+      [`participantDetails.${uid}`]: sanitize({ ...participantInfo, id: uid, joinedAt: now }),
     };
     if (answer) {
       updates.answer = { type: answer.type, sdp: answer.sdp };
@@ -374,11 +390,21 @@ export const callService = {
     );
   },
 
-  subscribeIncomingCalls(userId: string, onIncoming: (calls: CallSession[]) => void) {
+  subscribeIncomingCalls(
+    _userId: string,
+    onIncoming: (calls: CallSession[]) => void,
+    onError?: (err: any) => void
+  ) {
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
+      onIncoming([]);
+      return () => {};
+    }
+
+    // Single-field query avoids composite index & matches security rules cleanly
     const q = query(
       collection(db, 'calls'),
-      where('calleeIds', 'array-contains', userId),
-      where('status', '==', 'ringing')
+      where('calleeIds', 'array-contains', uid)
     );
 
     return onSnapshot(
@@ -388,7 +414,8 @@ export const callService = {
         const activeRinging = snap.docs
           .map((d) => d.data() as CallSession)
           .filter((c) => {
-            if (c.callerId === userId) return false;
+            if (c.status !== 'ringing') return false;
+            if (c.callerId === uid) return false;
             const createdMs = new Date(c.createdAt).getTime();
             // Ignore stale ringing calls older than 90 seconds
             return !isNaN(createdMs) && nowMs - createdMs < 90_000;
@@ -399,6 +426,7 @@ export const callService = {
       },
       (err) => {
         console.warn('Incoming calls listener notice:', err);
+        if (onError) onError(err);
       }
     );
   },

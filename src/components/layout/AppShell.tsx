@@ -44,6 +44,23 @@ interface AppShellProps {
   onOpenOnboarding?: () => void;
 }
 
+const SWIPEABLE_ROUTES: FamilyNavRoute[] = [
+  'chat',
+  'family',
+  'children',
+  'medical',
+  'expenses',
+  'bills',
+  'notes',
+  'planner',
+  'photos',
+  'documents',
+  'urgent',
+  'ai',
+  'personal',
+  'settings',
+];
+
 export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }) => {
   const { user, logout } = useAuth();
   const {
@@ -63,8 +80,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
   const [familyDropdownOpen, setFamilyDropdownOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [copiedQuickShare, setCopiedQuickShare] = useState(false);
+  const [swipeFeedback, setSwipeFeedback] = useState<string | null>(null);
   const desktopDropdownRef = useRef<HTMLDivElement>(null);
   const mobileDropdownRef = useRef<HTMLDivElement>(null);
+  const mainContainerRef = useRef<HTMLElement>(null);
+  const swipeStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    blocked: boolean;
+  } | null>(null);
+  const swipeFeedbackTimerRef = useRef<any>(null);
 
   useBackButtonClose(
     mobileMenuOpen && !familyDropdownOpen && !profileModalOpen,
@@ -170,6 +196,93 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
       setCurrentRoute(id);
     }
     setMobileMenuOpen(false);
+  };
+
+  const isInsideHorizontalScroll = (target: EventTarget | null): boolean => {
+    let el = target as HTMLElement | null;
+    while (el && el !== mainContainerRef.current && el !== document.body) {
+      if (el.dataset?.noSwipe === 'true') return true;
+      const tag = el.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        el.isContentEditable
+      ) {
+        return true;
+      }
+      if (el.scrollWidth > el.clientWidth + 8) {
+        const overflowX = window.getComputedStyle(el).overflowX;
+        if (overflowX === 'auto' || overflowX === 'scroll') return true;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  };
+
+  const handleMainTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (
+      e.touches.length !== 1 ||
+      mobileMenuOpen ||
+      profileModalOpen ||
+      familyDropdownOpen ||
+      document.querySelector('[role="dialog"]')
+    ) {
+      swipeStartRef.current = null;
+      return;
+    }
+
+    const touch = e.touches[0];
+    swipeStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+      blocked: isInsideHorizontalScroll(e.target),
+    };
+  };
+
+  const handleMainTouchEnd = (e: React.TouchEvent<HTMLElement>) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || start.blocked || e.changedTouches.length !== 1) return;
+
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const dt = Date.now() - start.time;
+
+    if (dt >= 650 || Math.abs(dx) < 72 || Math.abs(dx) <= Math.abs(dy) * 1.75) {
+      return;
+    }
+
+    if (currentRoute === 'chat' && document.body.dataset.chatThreadOpen === 'true') {
+      if (dx > 0) {
+        window.dispatchEvent(new CustomEvent('familyhub:chat-swipe-back'));
+      }
+      return;
+    }
+
+    const normalizedCurrent: FamilyNavRoute =
+      currentRoute === 'money' ? 'expenses' : currentRoute;
+    const idx = SWIPEABLE_ROUTES.indexOf(normalizedCurrent);
+    if (idx === -1) return;
+
+    const nextIdx = dx < 0 ? idx + 1 : idx - 1;
+    if (nextIdx < 0 || nextIdx >= SWIPEABLE_ROUTES.length) return;
+
+    const nextRoute = SWIPEABLE_ROUTES[nextIdx];
+    setCurrentRoute(nextRoute);
+    if (mainContainerRef.current) {
+      mainContainerRef.current.scrollTo({ top: 0, behavior: 'auto' });
+    }
+
+    const label =
+      navItems.find((n) => n.id === nextRoute)?.label || nextRoute;
+    setSwipeFeedback(label);
+    if (swipeFeedbackTimerRef.current) clearTimeout(swipeFeedbackTimerRef.current);
+    swipeFeedbackTimerRef.current = setTimeout(() => {
+      setSwipeFeedback(null);
+    }, 900);
   };
 
   return (
@@ -370,11 +483,21 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
           )}
 
           {/* ---------------- Main Content View ---------------- */}
-          {/* Enables native fluid scrolling on mobile with touch momentum and bottom padding */}
-          <main className={`flex-1 relative min-h-0 ${currentRoute === 'chat' ? 'overflow-hidden' : 'overflow-y-auto touch-scroll overscroll-contain'}`}>
+          {/* Enables native fluid scrolling & left/right horizontal swipe navigation */}
+          <main
+            ref={mainContainerRef}
+            onTouchStart={handleMainTouchStart}
+            onTouchEnd={handleMainTouchEnd}
+            className={`flex-1 relative min-h-0 touch-pan-y ${currentRoute === 'chat' ? 'overflow-hidden' : 'overflow-y-auto touch-scroll overscroll-contain'}`}
+          >
             <div className={`w-full min-h-full ${currentRoute === 'chat' ? 'h-full' : 'pb-24 lg:pb-10'}`}>
               {children}
             </div>
+            {swipeFeedback && (
+              <div className="pointer-events-none fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded-full bg-slate-900/85 dark:bg-slate-800/95 text-white text-xs font-bold shadow-lg backdrop-blur-md animate-in fade-in zoom-in-95 duration-150">
+                {swipeFeedback}
+              </div>
+            )}
           </main>
 
           {/* ---------------- Mobile Bottom Navigation ---------------- */}
