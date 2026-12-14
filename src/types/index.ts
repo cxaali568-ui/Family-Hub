@@ -1572,8 +1572,8 @@ export interface CallSession {
   activeParticipantIds: string[];
   participantDetails: Record<string, CallParticipantInfo>;
   status: CallStatus;
-  offer?: { type: string; sdp: string };
-  answer?: { type: string; sdp: string };
+  offer?: { type: string; sdp: string; senderId?: string };
+  answer?: { type: string; sdp: string; senderId?: string };
   latestReaction?: CallReaction;
   latestCaption?: CallCaption;
   createdAt: string;

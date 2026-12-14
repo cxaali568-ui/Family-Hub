@@ -29,6 +29,7 @@ import {
   SlidersHorizontal,
   Check,
   X,
+  RefreshCw,
 } from 'lucide-react';
 
 type VideoFilterId = 'normal' | 'warm' | 'cool' | 'vintage' | 'neon';
@@ -59,6 +60,38 @@ function formatDuration(sec: number): string {
   }
   return `${mins.toString().padStart(2, '0')}:${rem.toString().padStart(2, '0')}`;
 }
+
+const StreamAudioPlayer: React.FC<{
+  stream: MediaStream | null;
+  unlockTrigger: number;
+  onAutoplayBlocked: () => void;
+  onPlaybackStarted: () => void;
+}> = ({ stream, unlockTrigger, onAutoplayBlocked, onPlaybackStarted }) => {
+  const ref = useRef<HTMLAudioElement>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream || null;
+    }
+    if (!stream) return;
+
+    el.muted = false;
+    el.volume = 1;
+    el.play()
+      .then(() => {
+        onPlaybackStarted();
+      })
+      .catch((err: any) => {
+        if (err?.name === 'NotAllowedError') {
+          onAutoplayBlocked();
+        }
+      });
+  }, [stream, unlockTrigger, onAutoplayBlocked, onPlaybackStarted]);
+
+  return <audio ref={ref} autoPlay playsInline className="sr-only" />;
+};
 
 const StreamVideoPlayer: React.FC<{
   stream: MediaStream | null;
@@ -105,6 +138,7 @@ export const CallOverlay: React.FC = () => {
     activeCall,
     incomingCall,
     localStream,
+    screenStream,
     remoteStreams,
     isMuted,
     isVideoOff,
@@ -115,6 +149,8 @@ export const CallOverlay: React.FC = () => {
     setSoundEffectsEnabled,
     callDurationSec,
     mediaWarning,
+    callConnectionState,
+    hasTurnConfigured,
     floatingReactions,
     captionsEnabled,
     toggleCaptions,
@@ -128,6 +164,8 @@ export const CallOverlay: React.FC = () => {
     toggleVideo,
     flipCamera,
     toggleScreenShare,
+    retryLocalMedia,
+    reconnectCall,
     sendReaction,
   } = useCall();
 
@@ -136,6 +174,8 @@ export const CallOverlay: React.FC = () => {
   const [showMoreTray, setShowMoreTray] = useState(false);
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
   const [showSoundboard, setShowSoundboard] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [audioUnlockCount, setAudioUnlockCount] = useState(0);
 
   const primaryRemoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -333,12 +373,28 @@ export const CallOverlay: React.FC = () => {
     ? undefined
     : otherParticipant?.avatar || activeCall.callerAvatar;
 
+  const persistentAudioPlayers = (
+    <>
+      {remoteEntries.map(([peerId, stream]) => (
+        <StreamAudioPlayer
+          key={`audio-${peerId}`}
+          stream={stream}
+          unlockTrigger={audioUnlockCount}
+          onAutoplayBlocked={() => setAudioBlocked(true)}
+          onPlaybackStarted={() => setAudioBlocked(false)}
+        />
+      ))}
+    </>
+  );
+
   // ============================================================
   // 2. Minimized Floating Pill Bar
   // ============================================================
   if (isMinimized) {
     return (
-      <div className="fixed bottom-4 right-4 z-[80] flex items-center gap-2 px-3.5 py-2 rounded-full bg-slate-900/95 text-white border border-white/15 shadow-2xl backdrop-blur-xl animate-in slide-in-from-bottom-4 duration-200 max-w-[92vw]">
+      <>
+        {persistentAudioPlayers}
+        <div className="fixed bottom-4 right-4 z-[80] flex items-center gap-2 px-3.5 py-2 rounded-full bg-slate-900/95 text-white border border-white/15 shadow-2xl backdrop-blur-xl animate-in slide-in-from-bottom-4 duration-200 max-w-[92vw]">
         <div
           onClick={() => setIsMinimized(false)}
           className="flex items-center gap-2.5 cursor-pointer min-w-0 pr-1"
@@ -385,14 +441,22 @@ export const CallOverlay: React.FC = () => {
           <PhoneOff className="w-4 h-4" />
         </button>
       </div>
+      </>
     );
   }
 
   // ============================================================
   // 3. Active / Outgoing Call Studio (1:1 & Group Lifestyle UI)
   // ============================================================
-  const hasRemoteVideo = remoteEntries.some(([, st]) =>
-    st.getVideoTracks().some((t) => t.enabled)
+  const hasRemoteVideo = remoteEntries.some(([peerId, st]) => {
+    const info = activeCall.participantDetails?.[peerId];
+    return (
+      st.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled) &&
+      !(info?.videoOff && !info?.screenSharing)
+    );
+  });
+  const hasRemoteAudio = remoteEntries.some(([, st]) =>
+    st.getAudioTracks().some((t) => t.readyState === 'live')
   );
   const hasLocalVideo = Boolean(localStream && localStream.getVideoTracks().length > 0 && !isVideoOff);
   const statusLine =
@@ -402,8 +466,24 @@ export const CallOverlay: React.FC = () => {
       ? 'Calling...'
       : 'Connecting...';
 
+  const voiceCenterStatus =
+    activeCall.status === 'ringing'
+      ? 'Waiting for answer...'
+      : callConnectionState === 'failed'
+      ? hasTurnConfigured
+        ? 'Connection interrupted — tap Retry'
+        : 'Connection blocked by network (TURN relay needed)'
+      : callConnectionState === 'reconnecting'
+      ? 'Reconnecting audio...'
+      : callConnectionState === 'connected'
+      ? hasRemoteAudio
+        ? 'Connected · HD Voice'
+        : 'Connected · Listen Only'
+      : 'Connecting voice & media...';
+
   return (
     <div className="fixed inset-0 z-[80] bg-[#0B0F17] text-white flex flex-col overflow-hidden select-none animate-in fade-in duration-150">
+      {persistentAudioPlayers}
       {/* Subtle Lifestyle Backdrop when Audio / Waiting */}
       {(!hasRemoteVideo || remoteEntries.length === 0) && (
         <div className="pointer-events-none absolute inset-0 overflow-hidden">
@@ -467,11 +547,59 @@ export const CallOverlay: React.FC = () => {
         </div>
       </div>
 
-      {/* Warning Banner (only when microphone/camera restricted) */}
+      {/* Warning / Action Banners (Mic permission, Autoplay unlock, ICE failed) */}
       {mediaWarning && (
-        <div className="relative z-20 mx-4 mt-1 px-3.5 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/25 text-amber-200 text-xs flex items-center gap-2 shrink-0 backdrop-blur-md">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{mediaWarning}</span>
+        <div className="relative z-20 mx-4 mt-1 px-3.5 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/25 text-amber-200 text-xs flex items-center justify-between gap-2 shrink-0 backdrop-blur-md">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="truncate sm:whitespace-normal">{mediaWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={retryLocalMedia}
+            className="px-2.5 py-1 rounded-xl bg-amber-400 text-slate-950 font-semibold shrink-0 hover:bg-amber-300 cursor-pointer transition-colors"
+          >
+            Retry Mic
+          </button>
+        </div>
+      )}
+
+      {audioBlocked && (
+        <div className="relative z-20 mx-4 mt-1.5 px-3.5 py-2 rounded-2xl bg-emerald-500/20 border border-emerald-400/35 text-emerald-100 text-xs flex items-center justify-between gap-2 shrink-0 backdrop-blur-md">
+          <div className="flex items-center gap-2">
+            <Volume2 className="w-4 h-4 shrink-0 text-emerald-300" />
+            <span>Browser paused call sound — tap to enable speaker audio.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setAudioUnlockCount((c) => c + 1);
+              setAudioBlocked(false);
+            }}
+            className="px-3 py-1 rounded-xl bg-emerald-500 text-white font-semibold shrink-0 hover:bg-emerald-400 cursor-pointer transition-colors"
+          >
+            Enable Audio
+          </button>
+        </div>
+      )}
+
+      {activeCall.status === 'active' && callConnectionState === 'failed' && (
+        <div className="relative z-20 mx-4 mt-1.5 px-3.5 py-2 rounded-2xl bg-rose-500/20 border border-rose-400/30 text-rose-100 text-xs flex items-center justify-between gap-2 shrink-0 backdrop-blur-md">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-300" />
+            <span>
+              {hasTurnConfigured
+                ? 'Peer connection lost. Tap Retry to reconnect.'
+                : 'Peer media blocked by router/mobile NAT (TURN server not configured).'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={reconnectCall}
+            className="px-3 py-1 rounded-xl bg-rose-500 text-white font-semibold shrink-0 hover:bg-rose-400 cursor-pointer flex items-center gap-1 transition-colors"
+          >
+            <RefreshCw className="w-3 h-3" /> Retry
+          </button>
         </div>
       )}
 
@@ -489,7 +617,9 @@ export const CallOverlay: React.FC = () => {
           >
             {remoteEntries.map(([peerId, stream], idx) => {
               const info = activeCall.participantDetails?.[peerId];
-              const hasTrackVideo = stream.getVideoTracks().some((t) => t.enabled);
+              const hasTrackVideo =
+                stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled) &&
+                !(info?.videoOff && !info?.screenSharing);
               return (
                 <div
                   key={peerId}
@@ -498,9 +628,9 @@ export const CallOverlay: React.FC = () => {
                   {hasTrackVideo ? (
                     <StreamVideoPlayer
                       stream={stream}
-                      muted={false}
+                      muted={true}
                       videoRefExternal={idx === 0 ? primaryRemoteVideoRef : undefined}
-                      className="w-full h-full object-cover"
+                      className={`w-full h-full ${info?.screenSharing ? 'object-contain bg-black' : 'object-cover'}`}
                     />
                   ) : (
                     <div className="flex flex-col items-center gap-3">
@@ -511,7 +641,6 @@ export const CallOverlay: React.FC = () => {
                         className="w-24 h-24 ring-2 ring-white/20"
                       />
                       <p className="text-sm font-semibold">{info?.name || 'Connected'}</p>
-                      <StreamVideoPlayer stream={stream} muted={false} className="hidden" />
                     </div>
                   )}
 
@@ -532,10 +661,6 @@ export const CallOverlay: React.FC = () => {
         ) : (
           /* Voice / Ringing Lifestyle Centerpiece */
           <div className="flex flex-col items-center justify-center text-center max-w-md w-full space-y-5">
-            {remoteEntries.map(([peerId, stream]) => (
-              <StreamVideoPlayer key={peerId} stream={stream} muted={false} className="hidden" />
-            ))}
-
             <div className="relative flex items-center justify-center">
               <div className="absolute -inset-6 rounded-full bg-emerald-500/15 blur-2xl" />
               <div className="p-1.5 rounded-full bg-gradient-to-b from-white/25 to-white/5 shadow-2xl">
@@ -557,11 +682,7 @@ export const CallOverlay: React.FC = () => {
             <div className="space-y-1">
               <h3 className="text-2xl font-bold tracking-tight text-white">{callTitle}</h3>
               <p className="text-sm text-slate-300 font-medium">
-                {activeCall.status === 'ringing'
-                  ? 'Waiting for answer...'
-                  : remoteEntries.length > 0
-                  ? 'Connected · HD Voice'
-                  : 'Setting up audio...'}
+                {voiceCenterStatus}
               </p>
             </div>
 
@@ -604,8 +725,8 @@ export const CallOverlay: React.FC = () => {
           </div>
         )}
 
-        {/* Tap-to-Mirror Self Video PiP Card */}
-        {(hasLocalVideo || isScreenSharing) && (
+        {/* Tap-to-Mirror Self Video / Screen Share PiP Card */}
+        {(hasLocalVideo || (isScreenSharing && Boolean(screenStream))) && (
           <button
             type="button"
             onClick={() => !isScreenSharing && setMirrorLocal((m) => !m)}
@@ -613,15 +734,15 @@ export const CallOverlay: React.FC = () => {
             className="absolute bottom-4 right-4 w-28 sm:w-36 aspect-[3/4] rounded-3xl overflow-hidden bg-slate-900 border-2 border-white/25 shadow-2xl z-20 cursor-pointer transition-transform active:scale-95"
           >
             <StreamVideoPlayer
-              stream={localStream}
+              stream={isScreenSharing && screenStream ? screenStream : localStream}
               muted={true}
               mirrored={mirrorLocal && !isScreenSharing}
               filterCss={isScreenSharing ? '' : filterCss}
               videoRefExternal={localVideoRef}
-              className="w-full h-full object-cover"
+              className={`w-full h-full ${isScreenSharing ? 'object-contain bg-black' : 'object-cover'}`}
             />
             <span className="absolute bottom-2 left-2.5 text-[10px] font-semibold text-white drop-shadow">
-              You
+              {isScreenSharing ? 'Screen' : 'You'}
             </span>
           </button>
         )}

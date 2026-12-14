@@ -20,13 +20,57 @@ import {
   CallCaption,
 } from '../types';
 
-export const ICE_SERVERS: RTCConfiguration = {
-  iceServers: [
+function getEnvVar(key: string): string {
+  try {
+    const viteEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
+    if (viteEnv && typeof viteEnv[key] === 'string') return viteEnv[key].trim();
+  } catch {}
+  try {
+    if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+      return process.env[key]!.trim();
+    }
+  } catch {}
+  return '';
+}
+
+export function hasTurnServerConfigured(): boolean {
+  const urls = getEnvVar('VITE_TURN_URLS') || getEnvVar('VITE_TURN_URL');
+  return Boolean(urls);
+}
+
+export function getIceConfig(): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
-  ],
-};
+    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun4.l.google.com:19302' },
+  ];
+
+  const rawTurnUrls = getEnvVar('VITE_TURN_URLS') || getEnvVar('VITE_TURN_URL');
+  if (rawTurnUrls) {
+    const turnUrls = rawTurnUrls
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    const username = getEnvVar('VITE_TURN_USERNAME');
+    const credential = getEnvVar('VITE_TURN_CREDENTIAL');
+    if (turnUrls.length > 0) {
+      iceServers.push({
+        urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls,
+        ...(username ? { username } : {}),
+        ...(credential ? { credential } : {}),
+      });
+    }
+  }
+
+  return {
+    iceServers,
+    iceCandidatePoolSize: 10,
+  };
+}
+
+export const ICE_SERVERS: RTCConfiguration = getIceConfig();
 
 function sanitize<T extends Record<string, any>>(obj: T): T {
   if (!obj || typeof obj !== 'object') return obj;
@@ -156,7 +200,7 @@ export const callService = {
     caller: { id: string; name: string; avatar?: string };
     calleeIds: string[];
     participantDetails: Record<string, CallParticipantInfo>;
-    offer?: { type: string; sdp: string };
+    offer?: { type: string; sdp: string; senderId?: string };
   }): Promise<CallSession> {
     const fbUser = await waitForAuthReady();
     if (!fbUser?.uid) {
@@ -189,7 +233,15 @@ export const callService = {
       activeParticipantIds: [authoritativeCallerId],
       participantDetails: params.participantDetails,
       status: 'ringing',
-      ...(params.offer ? { offer: params.offer } : {}),
+      ...(params.offer
+        ? {
+            offer: sanitize({
+              type: params.offer.type,
+              sdp: params.offer.sdp,
+              senderId: params.offer.senderId || authoritativeCallerId,
+            }),
+          }
+        : {}),
       createdAt: now,
       updatedAt: now,
     });
@@ -198,9 +250,24 @@ export const callService = {
     return session;
   },
 
-  async setOffer(callId: string, offer: { type: string; sdp: string }): Promise<void> {
+  async setOffer(callId: string, offer: { type: string; sdp: string; senderId?: string }): Promise<void> {
     await updateDoc(doc(db, 'calls', callId), {
-      offer: { type: offer.type, sdp: offer.sdp },
+      offer: sanitize({
+        type: offer.type,
+        sdp: offer.sdp,
+        senderId: offer.senderId,
+      }),
+      updatedAt: new Date().toISOString(),
+    });
+  },
+
+  async setAnswer(callId: string, answer: { type: string; sdp: string; senderId?: string }): Promise<void> {
+    await updateDoc(doc(db, 'calls', callId), {
+      answer: sanitize({
+        type: answer.type,
+        sdp: answer.sdp,
+        senderId: answer.senderId,
+      }),
       updatedAt: new Date().toISOString(),
     });
   },
@@ -209,7 +276,7 @@ export const callService = {
     callId: string,
     userId: string,
     participantInfo: CallParticipantInfo,
-    answer?: { type: string; sdp: string }
+    answer?: { type: string; sdp: string; senderId?: string }
   ): Promise<void> {
     const fbUser = await waitForAuthReady();
     const uid = fbUser?.uid || userId;
@@ -222,7 +289,11 @@ export const callService = {
       [`participantDetails.${uid}`]: sanitize({ ...participantInfo, id: uid, joinedAt: now }),
     };
     if (answer) {
-      updates.answer = { type: answer.type, sdp: answer.sdp };
+      updates.answer = sanitize({
+        type: answer.type,
+        sdp: answer.sdp,
+        senderId: answer.senderId || uid,
+      });
     }
     await updateDoc(doc(db, 'calls', callId), updates);
   },
@@ -293,18 +364,40 @@ export const callService = {
   },
 
   // Peer-to-peer mesh signaling for multi-participant Group Calls
-  async setPeerOffer(callId: string, pairId: string, offer: { type: string; sdp: string }) {
+  async setPeerOffer(
+    callId: string,
+    pairId: string,
+    offer: { type: string; sdp: string; senderId?: string }
+  ) {
     await setDoc(
       doc(db, 'calls', callId, 'peers', pairId),
-      { offer: { type: offer.type, sdp: offer.sdp }, updatedAt: Date.now() },
+      {
+        offer: sanitize({
+          type: offer.type,
+          sdp: offer.sdp,
+          senderId: offer.senderId,
+        }),
+        updatedAt: Date.now(),
+      },
       { merge: true }
     );
   },
 
-  async setPeerAnswer(callId: string, pairId: string, answer: { type: string; sdp: string }) {
+  async setPeerAnswer(
+    callId: string,
+    pairId: string,
+    answer: { type: string; sdp: string; senderId?: string }
+  ) {
     await setDoc(
       doc(db, 'calls', callId, 'peers', pairId),
-      { answer: { type: answer.type, sdp: answer.sdp }, updatedAt: Date.now() },
+      {
+        answer: sanitize({
+          type: answer.type,
+          sdp: answer.sdp,
+          senderId: answer.senderId,
+        }),
+        updatedAt: Date.now(),
+      },
       { merge: true }
     );
   },
@@ -312,7 +405,10 @@ export const callService = {
   subscribePeerDoc(
     callId: string,
     pairId: string,
-    onData: (data: { offer?: RTCSessionDescriptionInit; answer?: RTCSessionDescriptionInit }) => void
+    onData: (data: {
+      offer?: { type: RTCSdpType; sdp: string; senderId?: string };
+      answer?: { type: RTCSdpType; sdp: string; senderId?: string };
+    }) => void
   ) {
     return onSnapshot(
       doc(db, 'calls', callId, 'peers', pairId),
