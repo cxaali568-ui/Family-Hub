@@ -34,6 +34,8 @@ import {
   Sparkles,
   Share2,
   ShieldCheck,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { FamilyNavRoute } from '../../types';
 import { UserProfileModal } from '../profile/UserProfileModal';
@@ -73,6 +75,8 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
     familyPermissions,
     mobileMenuOpen,
     setMobileMenuOpen,
+    sidebarCollapsed,
+    setSidebarCollapsed,
   } = useFamily();
   const { unreadCount, setIsOpen: setNotificationOpen } = useNotifications();
   const { t } = useLanguage();
@@ -286,42 +290,58 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
   };
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-slate-100 dark:bg-slate-950 font-sans">
+    <div className="flex flex-col h-dvh w-screen overflow-hidden bg-slate-100 dark:bg-slate-950 font-sans">
       {/* Network Connection Status */}
       <OfflineBanner />
 
       <div className="flex flex-1 overflow-hidden relative">
-        {/* ---------------- Desktop Sidebar ---------------- */}
-        <aside className="hidden lg:flex flex-col w-68 bg-white dark:bg-slate-900 border-r border-slate-200/90 dark:border-slate-800/90 shrink-0 z-20">
-          {/* Single App Identity Header at top of Menu */}
-          <div ref={desktopDropdownRef} className="relative px-4 py-3.5 border-b border-slate-100 dark:border-slate-800">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-3 overflow-hidden">
-                <Avatar
-                  src={currentFamily?.photo || currentFamily?.avatar}
-                  name={currentFamily?.name || 'Khan House'}
-                  size="md"
-                  className="ring-2 ring-amber-500/30 shrink-0 shadow-xs"
-                />
-                <div className="overflow-hidden">
-                  <h1 className="text-sm font-extrabold tracking-tight text-slate-900 dark:text-slate-100 leading-snug truncate">
-                    {currentFamily?.name || 'Khan House'}
-                  </h1>
-                  <p className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold truncate flex items-center gap-1">
-                    <span>FamilyHub Space</span>
-                  </p>
+        {/* ---------------- Desktop / Tablet Sidebar (Collapsible to Left) ---------------- */}
+        {!sidebarCollapsed && (
+          <aside className="hidden lg:flex flex-col w-60 xl:w-68 bg-white dark:bg-slate-900 border-r border-slate-200/90 dark:border-slate-800/90 shrink-0 z-20 transition-all">
+            {/* Single App Identity Header at top of Menu */}
+            <div ref={desktopDropdownRef} className="relative px-3.5 py-3.5 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-2.5 overflow-hidden">
+                  <Avatar
+                    src={currentFamily?.photo || currentFamily?.avatar}
+                    name={currentFamily?.name || 'Khan House'}
+                    size="md"
+                    className="ring-2 ring-amber-500/30 shrink-0 shadow-xs"
+                  />
+                  <div className="overflow-hidden">
+                    <h1 className="text-sm font-extrabold tracking-tight text-slate-900 dark:text-slate-100 leading-snug truncate">
+                      {currentFamily?.name || 'Khan House'}
+                    </h1>
+                    <p className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold truncate flex items-center gap-1">
+                      <span>FamilyHub Space</span>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setFamilyDropdownOpen(!familyDropdownOpen)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                    title="Switch or Join Family Space"
+                    aria-label="Switch Family Space"
+                  >
+                    <ChevronDown className={`w-4 h-4 transition-transform ${familyDropdownOpen ? 'rotate-180' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFamilyDropdownOpen(false);
+                      setSidebarCollapsed(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                    title="Move menu to left edge (Distraction-free mode)"
+                    aria-label="Collapse sidebar menu"
+                  >
+                    <PanelLeftClose className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
-
-              <button
-                onClick={() => setFamilyDropdownOpen(!familyDropdownOpen)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-                title="Switch or Join Family Space"
-                aria-label="Switch Family Space"
-              >
-                <ChevronDown className={`w-4 h-4 transition-transform ${familyDropdownOpen ? 'rotate-180' : ''}`} />
-              </button>
-            </div>
 
             {/* Family Switcher Dropdown (Hidden by default so users never click by mistake) */}
             {familyDropdownOpen && (
@@ -421,11 +441,12 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
             <PWAInstallPrompt variant="menu-item" />
           </div>
         </aside>
+        )}
 
-        {/* ---------------- Mobile Top Bar ---------------- */}
+        {/* ---------------- Top Bar (Mobile/Tablet, or Desktop when Sidebar Collapsed) ---------------- */}
         <div className="flex-1 flex flex-col h-full overflow-hidden">
           {currentRoute !== 'chat' && (
-            <header className="lg:hidden flex items-center justify-between px-3.5 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 z-20 shrink-0">
+            <header className={`${sidebarCollapsed ? '' : 'lg:hidden '}flex items-center justify-between px-3.5 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 z-20 shrink-0`}>
               {/* Left: Menu Trigger & Single App Identity */}
               <div className="flex items-center gap-2.5 overflow-hidden">
                 <button
@@ -435,6 +456,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
                 >
                   <Menu className="w-5 h-5" />
                 </button>
+                {sidebarCollapsed && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarCollapsed(false)}
+                    className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 transition-colors cursor-pointer shrink-0"
+                    title="Dock sidebar menu"
+                  >
+                    <PanelLeftOpen className="w-4 h-4" />
+                    <span>Show Menu</span>
+                  </button>
+                )}
                 <div className="flex items-center gap-2 overflow-hidden">
                   <Avatar
                     src={currentFamily?.photo || currentFamily?.avatar}
@@ -560,9 +592,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
         </div>
       </div>
 
-      {/* ---------------- Mobile Full Drawer Menu ---------------- */}
+      {/* ---------------- Slide-In Left Drawer Menu (Mobile, Tablet, or Collapsed Sidebar) ---------------- */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className={`fixed inset-0 z-50 ${sidebarCollapsed ? 'flex' : 'lg:hidden flex'}`}>
           <div
             className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs"
             onClick={() => setMobileMenuOpen(false)}
@@ -588,6 +620,20 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
+                {sidebarCollapsed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSidebarCollapsed(false);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="hidden lg:flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 cursor-pointer"
+                    title="Dock sidebar on left"
+                    aria-label="Dock sidebar on left"
+                  >
+                    <PanelLeftOpen className="w-4 h-4" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setFamilyDropdownOpen(!familyDropdownOpen)}

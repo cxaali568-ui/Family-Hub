@@ -51,6 +51,8 @@ interface FamilyContextType {
   clearAllActivityLogs: () => Promise<void>;
   mobileMenuOpen: boolean;
   setMobileMenuOpen: (open: boolean) => void;
+  sidebarCollapsed: boolean;
+  setSidebarCollapsed: (collapsed: boolean) => void;
 
   // Data helpers for modules preserved from Step 1
   expenses: FamilyExpense[];
@@ -147,6 +149,20 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [loadingFamilies, setLoadingFamilies] = useState<boolean>(() => !initialSnapshot.hasCache);
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
+  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('familyhub_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const setSidebarCollapsed = (collapsed: boolean) => {
+    setSidebarCollapsedState(collapsed);
+    try {
+      localStorage.setItem('familyhub_sidebar_collapsed', String(collapsed));
+    } catch {}
+  };
 
   const parseCurrentPath = (): FamilyNavRoute => {
     try {
@@ -559,6 +575,8 @@ export const FamilyProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         clearAllActivityLogs,
         mobileMenuOpen,
         setMobileMenuOpen,
+        sidebarCollapsed,
+        setSidebarCollapsed,
         expenses,
         bills,
         medicalRecords,

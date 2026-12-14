@@ -4,6 +4,7 @@ import { Avatar } from '../ui/Avatar';
 import { useToast } from '../../context/ToastContext';
 import { formatMessageTimestamp } from '../../utils/dateUtils';
 import { StickerBubbleCard } from './StickerBubbleCard';
+import { WhatsAppVoicePlayer } from './WhatsAppVoicePlayer';
 import { aiService } from '../../services/aiService';
 import { useBackButtonClose, useClickOutside } from '../../hooks/useOverlayDismiss';
 import {
@@ -16,126 +17,14 @@ import {
   Star,
   Copy,
   Check,
-  X,
-  AlertCircle,
   Eye,
-  Play,
-  Pause,
-  MoreHorizontal,
+  ChevronDown,
+  Download,
+  Forward,
   Languages,
   Volume2,
   Loader2,
 } from 'lucide-react';
-
-const VoiceMessagePlayer: React.FC<{ url: string; fileName: string; isCurrentUser: boolean }> = ({
-  url,
-  fileName,
-  isCurrentUser,
-}) => {
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  const togglePlay = () => {
-    if (!audioRef.current) return;
-    if (isPlaying) {
-      audioRef.current.pause();
-      setIsPlaying(false);
-    } else {
-      audioRef.current.play().then(() => setIsPlaying(true)).catch(console.error);
-    }
-  };
-
-  const handleTimeUpdate = () => {
-    if (!audioRef.current) return;
-    const cur = audioRef.current.currentTime;
-    const dur = audioRef.current.duration || 1;
-    setCurrentTime(cur);
-    setProgress((cur / dur) * 100);
-  };
-
-  const handleLoadedMetadata = () => {
-    if (audioRef.current) {
-      setDuration(audioRef.current.duration || 0);
-    }
-  };
-
-  const handleEnded = () => {
-    setIsPlaying(false);
-    setProgress(0);
-    setCurrentTime(0);
-  };
-
-  const formatAudioTime = (sec: number) => {
-    if (!sec || isNaN(sec)) return '0:00';
-    const mins = Math.floor(sec / 60);
-    const remainder = Math.floor(sec % 60);
-    return `${mins}:${remainder.toString().padStart(2, '0')}`;
-  };
-
-  return (
-    <div
-      className={`flex items-center gap-2.5 p-2.5 rounded-2xl border transition-all ${
-        isCurrentUser
-          ? 'bg-indigo-700/60 border-indigo-400/40 text-white'
-          : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 shadow-xs'
-      }`}
-    >
-      <audio
-        ref={audioRef}
-        src={url}
-        onTimeUpdate={handleTimeUpdate}
-        onLoadedMetadata={handleLoadedMetadata}
-        onEnded={handleEnded}
-        preload="metadata"
-      />
-      <button
-        type="button"
-        onClick={togglePlay}
-        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer shadow-xs transition-transform active:scale-90 ${
-          isCurrentUser
-            ? 'bg-white text-indigo-700 hover:bg-indigo-50'
-            : 'bg-indigo-600 text-white hover:bg-indigo-700'
-        }`}
-        aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
-      >
-        {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
-      </button>
-
-      <div className="flex-1 min-w-[130px] space-y-1">
-        {/* Waveform bars */}
-        <div className="flex items-center gap-1 h-3.5">
-          {[40, 70, 30, 90, 60, 100, 45, 80, 50, 85, 30, 75, 55, 95].map((h, i) => {
-            const barProgress = (i / 14) * 100;
-            const isPlayed = progress >= barProgress;
-            return (
-              <div
-                key={i}
-                className={`w-1 rounded-full transition-all duration-150 ${
-                  isPlayed
-                    ? isCurrentUser
-                      ? 'bg-white'
-                      : 'bg-indigo-600'
-                    : isCurrentUser
-                    ? 'bg-indigo-400/50'
-                    : 'bg-slate-300 dark:bg-slate-600'
-                }`}
-                style={{ height: `${h}%` }}
-              />
-            );
-          })}
-        </div>
-
-        <div className="flex items-center justify-between text-[10px] font-mono opacity-80">
-          <span>{formatAudioTime(currentTime)}</span>
-          <span>{duration > 0 ? formatAudioTime(duration) : fileName.replace('.webm', '')}</span>
-        </div>
-      </div>
-    </div>
-  );
-};
 
 interface MessageBubbleProps {
   message: Message;
@@ -148,6 +37,7 @@ interface MessageBubbleProps {
   onDeleteMessage: (messageId: string) => Promise<void>;
   onDeleteMessageForMe?: (messageId: string) => Promise<void>;
   onPreviewAttachment: (att: Attachment) => void;
+  onForward?: (message: Message) => void;
   isImportant?: boolean;
   onToggleImportant?: (messageId: string) => void;
   currentUserId: string;
@@ -168,6 +58,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onDeleteMessage,
   onDeleteMessageForMe,
   onPreviewAttachment,
+  onForward,
   isImportant = false,
   onToggleImportant,
   currentUserId,
@@ -186,6 +77,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const [translating, setTranslating] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const bubbleRootRef = useRef<HTMLDivElement>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef(false);
   const { showError } = useToast();
 
   useClickOutside(
@@ -215,6 +109,11 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     !message.text.trim() &&
     message.attachments?.length === 1 &&
     message.attachments[0].fileType === 'sticker';
+  const downloadableAttachment =
+    message.attachments?.find((a) => a.fileType !== 'sticker') || null;
+  const isAutoVoiceCaption =
+    Boolean(message.attachments?.some((a) => a.fileType === 'audio')) &&
+    /^🎙️\s*Voice Message\s*\(\d+s\)$/i.test(message.text.trim());
 
   const handleTranslateMessage = async () => {
     if (!message.text.trim()) return;
@@ -310,12 +209,69 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const handleDownloadAttachment = () => {
+    if (!downloadableAttachment) return;
+    const link = document.createElement('a');
+    link.href = downloadableAttachment.url;
+    link.download = downloadableAttachment.fileName || 'attachment';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.click();
+  };
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleBubbleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (isDeleted || isEditing || e.touches.length !== 1) return;
+    longPressTriggeredRef.current = false;
+    const touch = e.touches[0];
+    touchStartPosRef.current = { x: touch.clientX, y: touch.clientY };
+    clearLongPressTimer();
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      setShowEmojiPicker(false);
+      setShowActionsMenu(true);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(15);
+      }
+    }, 420);
+  };
+
+  const handleBubbleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!touchStartPosRef.current || !longPressTimerRef.current || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = Math.abs(touch.clientX - touchStartPosRef.current.x);
+    const dy = Math.abs(touch.clientY - touchStartPosRef.current.y);
+    if (dx > 10 || dy > 10) {
+      clearLongPressTimer();
+    }
+  };
+
+  const handleBubbleTouchEnd = () => {
+    clearLongPressTimer();
+    touchStartPosRef.current = null;
+  };
+
+  const handleBubbleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isDeleted || isEditing) return;
+    e.preventDefault();
+    setShowEmojiPicker(false);
+    setShowActionsMenu(true);
+  };
+
   return (
     <div
       ref={bubbleRootRef}
       className={`group relative flex flex-col ${
-        isFirstInGroup ? 'mt-3 mb-1' : 'my-0.5'
-      } ${isCurrentUser ? 'items-end' : 'items-start'}`}
+        showActionsMenu || showEmojiPicker ? 'z-30' : 'z-0'
+      } ${isFirstInGroup ? 'mt-3 mb-1' : 'my-0.5'} ${
+        isCurrentUser ? 'items-end' : 'items-start'
+      }`}
     >
       <div
         className={`flex gap-2.5 max-w-[92%] sm:max-w-[80%] md:max-w-[70%] ${
@@ -374,9 +330,14 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
           {/* Core Bubble */}
           <div
-            className={`relative rounded-2xl transition-all ${
+            onTouchStart={handleBubbleTouchStart}
+            onTouchMove={handleBubbleTouchMove}
+            onTouchEnd={handleBubbleTouchEnd}
+            onTouchCancel={handleBubbleTouchEnd}
+            onContextMenu={handleBubbleContextMenu}
+            className={`relative rounded-2xl transition-all select-none ${
               isEditing
-                ? 'w-[88vw] sm:w-full min-w-[280px] sm:min-w-[500px] max-w-2xl p-4 bg-white dark:bg-slate-900 border-2 border-indigo-500 shadow-2xl'
+                ? 'w-[88vw] sm:w-full min-w-[280px] sm:min-w-[500px] max-w-2xl p-4 bg-white dark:bg-slate-900 border-2 border-indigo-500 shadow-2xl select-text'
                 : isDeleted
                 ? 'px-4 py-2.5 bg-slate-100 dark:bg-slate-800/50 text-slate-400 italic border border-dashed border-slate-200 dark:border-slate-800 shadow-xs'
                 : isPureSticker
@@ -397,10 +358,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     {att.fileType === 'sticker' ? (
                       <StickerBubbleCard attachment={att} />
                     ) : att.fileType === 'audio' ? (
-                      <VoiceMessagePlayer
+                      <WhatsAppVoicePlayer
                         url={att.url}
                         fileName={att.fileName}
-                        isCurrentUser={isCurrentUser}
+                        isMe={isCurrentUser}
+                        viewOnce={att.viewOnce}
+                        attachmentId={att.id}
                       />
                     ) : att.fileType === 'video' ? (
                       <div className="relative overflow-hidden rounded-xl bg-black">
@@ -414,7 +377,13 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       </div>
                     ) : att.fileType === 'image' ? (
                       <div
-                        onClick={() => onPreviewAttachment(att)}
+                        onClick={() => {
+                          if (longPressTriggeredRef.current) {
+                            longPressTriggeredRef.current = false;
+                            return;
+                          }
+                          onPreviewAttachment(att);
+                        }}
                         className="relative group/att cursor-pointer overflow-hidden rounded-xl bg-black/5"
                       >
                         <img
@@ -429,7 +398,13 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       </div>
                     ) : (
                       <div
-                        onClick={() => onPreviewAttachment(att)}
+                        onClick={() => {
+                          if (longPressTriggeredRef.current) {
+                            longPressTriggeredRef.current = false;
+                            return;
+                          }
+                          onPreviewAttachment(att);
+                        }}
                         className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
                           isCurrentUser
                             ? 'bg-indigo-700/50 border-indigo-400/40 hover:bg-indigo-700/70'
@@ -505,7 +480,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   </button>
                 </div>
               </div>
-            ) : message.text ? (
+            ) : message.text && !isAutoVoiceCaption ? (
               <>
                 <p className="text-sm leading-relaxed whitespace-pre-wrap select-text break-words">
                   {message.text}
@@ -558,26 +533,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
               <span>{formatMessageTimestamp(message.createdAt)}</span>
 
-              {/* WhatsApp-style 3-Dots Action Trigger */}
-              {!isDeleted ? (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setShowActionsMenu((prev) => !prev);
-                  }}
-                  className="opacity-60 hover:opacity-100 p-0.5 rounded transition-opacity cursor-pointer ml-0.5"
-                  title="Message options"
-                  aria-label="Message options"
-                >
-                  <MoreHorizontal className="w-3.5 h-3.5" />
-                </button>
-              ) : onDeleteMessageForMe ? (
+              {isDeleted && onDeleteMessageForMe ? (
                 <button
                   type="button"
                   onClick={() => handleConfirmDeleteForMe()}
                   disabled={deleteLoading}
-                  className="opacity-60 hover:opacity-100 p-0.5 rounded transition-opacity cursor-pointer ml-0.5 text-rose-500"
+                  className="opacity-70 hover:opacity-100 p-0.5 rounded transition-opacity cursor-pointer ml-0.5 text-rose-500"
                   title="Remove for me"
                   aria-label="Remove for me"
                 >
@@ -585,6 +546,223 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 </button>
               ) : null}
             </div>
+
+            {/* WhatsApp-Style Top-Right Chevron Trigger */}
+            {!isDeleted && !isEditing && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowEmojiPicker(false);
+                  setShowActionsMenu((prev) => !prev);
+                }}
+                className={`absolute top-1.5 right-1.5 w-6 h-6 rounded-full flex items-center justify-center transition-all cursor-pointer z-20 ${
+                  showActionsMenu
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                } ${
+                  isCurrentUser && !isPureSticker
+                    ? 'bg-indigo-600/85 text-indigo-100 hover:text-white hover:bg-indigo-700/90'
+                    : 'bg-white/85 dark:bg-slate-800/90 text-slate-500 hover:text-slate-800 dark:text-slate-300 dark:hover:text-white shadow-2xs'
+                }`}
+                title="Message options"
+                aria-label="Message options"
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+            )}
+
+            {/* Quick Side Reaction Trigger (WhatsApp-style smiley next to bubble) */}
+            {!isDeleted && !isEditing && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowActionsMenu(false);
+                  setShowEmojiPicker((prev) => !prev);
+                }}
+                className={`absolute top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-white/95 dark:bg-slate-800/95 border border-slate-200/80 dark:border-slate-700 shadow-xs flex items-center justify-center text-slate-400 hover:text-amber-500 transition-all cursor-pointer z-10 ${
+                  isCurrentUser ? '-left-9' : '-right-9'
+                } ${
+                  showEmojiPicker
+                    ? 'opacity-100 scale-100'
+                    : 'opacity-0 scale-90 pointer-events-none sm:group-hover:opacity-100 sm:group-hover:scale-100 sm:group-hover:pointer-events-auto'
+                }`}
+                title="Add reaction"
+                aria-label="Add reaction to message"
+              >
+                <Smile className="w-4 h-4" />
+              </button>
+            )}
+
+            {/* WhatsApp-Style Vertical Dropdown Context Menu */}
+            {showActionsMenu && !isDeleted && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`absolute top-8 z-40 w-48 bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-200/80 dark:border-slate-700 py-1.5 text-slate-700 dark:text-slate-200 animate-in fade-in zoom-in-95 duration-100 ${
+                  isCurrentUser ? 'right-0' : 'left-0 sm:left-auto sm:right-0'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReply(message);
+                    setShowActionsMenu(false);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                >
+                  <Reply className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  <span>Reply</span>
+                </button>
+
+                {onForward && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onForward(message);
+                      setShowActionsMenu(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                  >
+                    <Forward className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    <span>Forward</span>
+                  </button>
+                )}
+
+                {message.text.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleCopyText();
+                      setShowActionsMenu(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                  >
+                    {copied ? (
+                      <Check className="w-4 h-4 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    )}
+                    <span>{copied ? 'Copied' : 'Copy'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowActionsMenu(false);
+                    setShowEmojiPicker(true);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                >
+                  <Smile className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  <span>React</span>
+                </button>
+
+                {canPin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onTogglePin(message.id, message.isPinned || false);
+                      setShowActionsMenu(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                  >
+                    <Pin className={`w-4 h-4 ${message.isPinned ? 'text-amber-500' : 'text-slate-500 dark:text-slate-400'}`} />
+                    <span>{message.isPinned ? 'Unpin' : 'Pin'}</span>
+                  </button>
+                )}
+
+                {onToggleImportant && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleImportant(message.id);
+                      setShowActionsMenu(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                  >
+                    <Star className={`w-4 h-4 ${isImportant ? 'text-amber-500 fill-current' : 'text-slate-500 dark:text-slate-400'}`} />
+                    <span>{isImportant ? 'Unstar' : 'Star'}</span>
+                  </button>
+                )}
+
+                {message.text.trim() && (
+                  <>
+                    <div className="h-px bg-slate-100 dark:bg-slate-700/80 my-1" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleTranslateMessage();
+                        setShowActionsMenu(false);
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                    >
+                      <Languages className="w-4 h-4 text-indigo-500" />
+                      <span>{translatedText ? 'Hide translation' : 'Translate'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSpeakMessage();
+                        setShowActionsMenu(false);
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                    >
+                      <Volume2 className="w-4 h-4 text-emerald-500" />
+                      <span>{isSpeaking ? 'Stop reading' : 'Listen'}</span>
+                    </button>
+                  </>
+                )}
+
+                {downloadableAttachment && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleDownloadAttachment();
+                      setShowActionsMenu(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    <span>Save as</span>
+                  </button>
+                )}
+
+                {isCurrentUser && !isAutoVoiceCaption && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditText(message.text);
+                      setIsEditing(true);
+                      setShowActionsMenu(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-slate-700/70 transition-colors text-left cursor-pointer"
+                  >
+                    <Edit2 className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    <span>Edit</span>
+                  </button>
+                )}
+
+                {(isCurrentUser || canDeleteForEveryone || onDeleteMessageForMe) && (
+                  <>
+                    <div className="h-px bg-slate-100 dark:bg-slate-700/80 my-1" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDeleteConfirm(true);
+                        setShowActionsMenu(false);
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2 text-[13px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors text-left cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Delete Confirmation Box (Delete for Me / Delete for Everyone) */}
@@ -652,161 +830,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         </div>
       </div>
 
-      {/* Floating Action Menu (Clean WhatsApp Style: Desktop on hover, Mobile on tap) */}
-      {!isDeleted && (
-        <div
-          className={`flex items-center gap-0.5 mt-0.5 transition-all bg-white/95 dark:bg-slate-800/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 rounded-full px-1.5 py-0.5 shadow-md z-10 ${
-            showActionsMenu
-              ? 'opacity-100 scale-100 pointer-events-auto'
-              : 'opacity-0 scale-95 pointer-events-none sm:group-hover:opacity-100 sm:group-hover:scale-100 sm:group-hover:pointer-events-auto'
-          } ${isCurrentUser ? 'mr-1 self-end' : 'ml-10 self-start'}`}
-        >
-          {/* Reaction button */}
-          <button
-            onClick={() => {
-              setShowEmojiPicker(!showEmojiPicker);
-              setShowActionsMenu(false);
-            }}
-            className="p-1.5 rounded-full text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
-            title="Add Reaction"
-            aria-label="Add reaction to message"
-          >
-            <Smile className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Reply */}
-          <button
-            onClick={() => {
-              onReply(message);
-              setShowActionsMenu(false);
-            }}
-            className="p-1.5 rounded-full text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
-            title="Reply"
-            aria-label="Reply to message"
-          >
-            <Reply className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Copy */}
-          <button
-            onClick={() => {
-              handleCopyText();
-              setShowActionsMenu(false);
-            }}
-            className="p-1.5 rounded-full text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
-            title="Copy Text"
-            aria-label="Copy message text"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-          </button>
-
-          {/* AI Translate & Listen Aloud (Free AI-era helpers) */}
-          {message.text.trim() && (
-            <>
-              <button
-                onClick={() => {
-                  handleTranslateMessage();
-                  setShowActionsMenu(false);
-                }}
-                className={`p-1.5 rounded-full transition-colors ${
-                  translatedText
-                    ? 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/60'
-                    : 'text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-700'
-                }`}
-                title={translatedText ? 'Hide translation' : 'Translate message (Urdu / English)'}
-                aria-label="Translate message"
-              >
-                <Languages className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                onClick={() => {
-                  handleSpeakMessage();
-                  setShowActionsMenu(false);
-                }}
-                className={`p-1.5 rounded-full transition-colors ${
-                  isSpeaking
-                    ? 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/60 animate-pulse'
-                    : 'text-slate-400 hover:text-emerald-600 hover:bg-slate-100 dark:hover:bg-slate-700'
-                }`}
-                title={isSpeaking ? 'Stop reading' : 'Listen aloud'}
-                aria-label="Listen aloud"
-              >
-                <Volume2 className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-
-          {/* Mark Important (User specific) */}
-          {onToggleImportant && (
-            <button
-              onClick={() => {
-                onToggleImportant(message.id);
-                setShowActionsMenu(false);
-              }}
-              className={`p-1.5 rounded-full transition-colors ${
-                isImportant
-                  ? 'text-amber-500'
-                  : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-              title={isImportant ? 'Unstar' : 'Star message'}
-              aria-label={isImportant ? 'Unstar message' : 'Star message'}
-            >
-              <Star className={`w-3.5 h-3.5 ${isImportant ? 'fill-current' : ''}`} />
-            </button>
-          )}
-
-          {/* Pin (if permitted) */}
-          {canPin && (
-            <button
-              onClick={() => {
-                onTogglePin(message.id, message.isPinned || false);
-                setShowActionsMenu(false);
-              }}
-              className={`p-1.5 rounded-full transition-colors ${
-                message.isPinned
-                  ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/60'
-                  : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-              title={message.isPinned ? 'Unpin message' : 'Pin message'}
-              aria-label={message.isPinned ? 'Unpin message' : 'Pin message'}
-            >
-              <Pin className="w-3.5 h-3.5" />
-            </button>
-          )}
-
-          {/* Sender-Only Edit Action */}
-          {isCurrentUser && (
-            <button
-              onClick={() => {
-                setEditText(message.text);
-                setIsEditing(true);
-                setShowActionsMenu(false);
-              }}
-              className="p-1.5 rounded-full text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-              title="Edit Message"
-              aria-label="Edit message"
-            >
-              <Edit2 className="w-3.5 h-3.5" />
-            </button>
-          )}
-
-          {/* Delete (Available for Me to all users, plus For Everyone to sender/admin) */}
-          {(isCurrentUser || canDeleteForEveryone || onDeleteMessageForMe) && (
-            <button
-              onClick={() => {
-                setShowDeleteConfirm(true);
-                setShowActionsMenu(false);
-              }}
-              className="p-1.5 rounded-full text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition-colors cursor-pointer"
-              title="Delete Message"
-              aria-label="Delete message"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-      )}
+      {/* (Actions moved into WhatsApp-style top-right Chevron dropdown menu above) */}
 
       {/* Quick Emoji Picker Popover */}
       {showEmojiPicker && (

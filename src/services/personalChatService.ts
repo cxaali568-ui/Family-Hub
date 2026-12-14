@@ -534,6 +534,7 @@ class PersonalChatService {
       url: att.url || '',
       previewUrl: att.previewUrl || att.url || '',
       ...(att.stickerMeta ? { stickerMeta: att.stickerMeta } : {}),
+      ...(att.viewOnce ? { viewOnce: true } : {}),
     }));
 
     const recipientId = recipient.id;

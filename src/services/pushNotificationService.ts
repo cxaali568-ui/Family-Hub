@@ -62,6 +62,47 @@ export async function ensureCallServiceWorker(): Promise<ServiceWorkerRegistrati
   }
 }
 
+async function registerFcmToken(
+  reg: ServiceWorkerRegistration | null,
+  uid?: string
+): Promise<boolean> {
+  const vapidKey = getConfiguredVapidKey();
+  if (!reg || !vapidKey || !uid || getApps().length === 0) return false;
+
+  try {
+    const messagingMod = await import('firebase/messaging');
+    const supported = await messagingMod.isSupported().catch(() => false);
+    if (!supported) return false;
+
+    const messaging = messagingMod.getMessaging(getApps()[0]);
+    const token = await messagingMod.getToken(messaging, {
+      vapidKey,
+      serviceWorkerRegistration: reg,
+    });
+    if (!token) return false;
+
+    await setDoc(
+      doc(db, 'users', uid, 'private', 'pushSubscription'),
+      {
+        fcmToken: token,
+        platform: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 140) : 'web',
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    return true;
+  } catch (err) {
+    console.warn('Optional FCM push token registration skipped:', err);
+    return false;
+  }
+}
+
+export async function syncPushSubscriptionIfGranted(uid?: string): Promise<boolean> {
+  if (!isPushNotificationSupported() || Notification.permission !== 'granted') return false;
+  const reg = await ensureCallServiceWorker();
+  return registerFcmToken(reg, uid);
+}
+
 export async function requestCallNotificationPermission(uid?: string): Promise<{
   permission: CallPushPermissionState;
   fcmTokenRegistered: boolean;
@@ -85,35 +126,7 @@ export async function requestCallNotificationPermission(uid?: string): Promise<{
   let fcmTokenRegistered = false;
   if (permission === 'granted') {
     const reg = await ensureCallServiceWorker();
-    const vapidKey = getConfiguredVapidKey();
-
-    if (reg && vapidKey && uid && getApps().length > 0) {
-      try {
-        const messagingMod = await import('firebase/messaging');
-        const supported = await messagingMod.isSupported().catch(() => false);
-        if (supported) {
-          const messaging = messagingMod.getMessaging(getApps()[0]);
-          const token = await messagingMod.getToken(messaging, {
-            vapidKey,
-            serviceWorkerRegistration: reg,
-          });
-          if (token) {
-            await setDoc(
-              doc(db, 'users', uid, 'private', 'pushSubscription'),
-              {
-                fcmToken: token,
-                platform: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 140) : 'web',
-                updatedAt: new Date().toISOString(),
-              },
-              { merge: true }
-            ).catch(() => {});
-            fcmTokenRegistered = true;
-          }
-        }
-      } catch (err) {
-        console.warn('Optional FCM push token registration skipped:', err);
-      }
-    }
+    fcmTokenRegistered = await registerFcmToken(reg, uid);
   }
 
   return { permission, fcmTokenRegistered };

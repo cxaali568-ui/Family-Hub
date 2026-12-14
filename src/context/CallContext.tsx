@@ -28,6 +28,7 @@ import {
   requestCallNotificationPermission,
   showIncomingCallNotification,
   subscribeCallNotificationActions,
+  syncPushSubscriptionIfGranted,
 } from '../services/pushNotificationService';
 import { aiService } from '../services/aiService';
 
@@ -430,12 +431,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [cleanupCallResources]);
 
-  // Register call notification service worker silently on auth ready
+  // Register call notification service worker & sync push token silently if permission already granted
   useEffect(() => {
     if (!authReady) return;
+    const uid = auth.currentUser?.uid || user?.id;
     void ensureCallServiceWorker();
+    void syncPushSubscriptionIfGranted(uid);
     setCallPushPermission(getCallNotificationPermission());
-  }, [authReady]);
+  }, [authReady, user?.id]);
 
   const enableCallNotifications = useCallback(async () => {
     const uid = auth.currentUser?.uid || user?.id;
@@ -780,10 +783,11 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const flushPendingIce = useCallback(async (pcKey: string, pc: RTCPeerConnection) => {
     const queued = pendingIceRef.current[pcKey] || [];
+    if (queued.length === 0) return;
     pendingIceRef.current[pcKey] = [];
-    for (const c of queued) {
-      await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-    }
+    await Promise.all(
+      queued.map((c) => pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}))
+    );
   }, []);
 
   const sendNegotiatedOffer = useCallback(
@@ -1173,8 +1177,24 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      const fbUser = await waitForAuthReady();
+      // Acquire media and verify auth in parallel to cut call setup latency
+      const authTask = auth.currentUser?.uid
+        ? Promise.resolve(auth.currentUser)
+        : waitForAuthReady();
+
+      cleanupCallResources();
+      setFacingMode('user');
+      setIsVideoOff(input.type === 'audio');
+      setCallConnectionState('connecting');
+
+      const [fbUser, stream] = await Promise.all([
+        authTask,
+        acquireLocalMedia(input.type, 'user'),
+      ]);
+
       if (!fbUser?.uid) {
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        setCallConnectionState('idle');
         showError('Your sign-in session is refreshing. Please sign in again to place calls.');
         return;
       }
@@ -1184,22 +1204,72 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         new Set(input.calleeIds.filter((id) => Boolean(id) && id !== callerUid))
       );
       if (filteredCalleeIds.length === 0) {
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        setCallConnectionState('idle');
         showError('No other family members available to call right now.');
         return;
       }
 
-      cleanupCallResources();
-      setFacingMode('user');
-      setIsVideoOff(input.type === 'audio');
-      setCallConnectionState('connecting');
-
-      const stream = await acquireLocalMedia(input.type, 'user');
       if (stream) {
         localStreamRef.current = stream;
         setLocalStream(stream);
       }
 
       try {
+        const myRealAvatar = resolveUploadedPhotoUrl(user.avatar || user.profileImage);
+        const callerInfo: CallParticipantInfo = {
+          id: callerUid,
+          name: user.name || user.fullName || fbUser.displayName || 'You',
+          avatar: myRealAvatar,
+          muted: !stream || stream.getAudioTracks().length === 0,
+          videoOff: input.type === 'audio' || !stream || stream.getVideoTracks().length === 0,
+          joinedAt: new Date().toISOString(),
+        };
+
+        const cleanedDetails: Record<string, CallParticipantInfo> = {};
+        Object.entries(input.participantDetails || {}).forEach(([pid, info]) => {
+          cleanedDetails[pid] = {
+            ...info,
+            avatar: resolveUploadedPhotoUrl(info?.avatar),
+          };
+        });
+        cleanedDetails[callerUid] = callerInfo;
+
+        const effectiveFamilyId = input.familyId || 'direct';
+
+        // Prepare direct personal chat parent doc concurrently while creating WebRTC offer
+        const ensureDirectParentPromise =
+          effectiveFamilyId === 'direct' && !input.isGroup && input.chatId && filteredCalleeIds[0]
+            ? import('../services/personalChatService').then(({ personalChatService }) => {
+                const targetUid = filteredCalleeIds[0];
+                const targetDetails = cleanedDetails[targetUid];
+                return personalChatService.ensureParentChatDocReady(
+                  {
+                    id: input.chatId,
+                    familyId: 'direct',
+                    isDirectExternal: true,
+                    participantIds: [callerUid, targetUid].sort(),
+                    participantDetails: {
+                      [callerUid]: {
+                        id: callerUid,
+                        name: callerInfo.name,
+                        avatar: callerInfo.avatar,
+                      },
+                      [targetUid]: {
+                        id: targetUid,
+                        name: targetDetails?.name || input.chatName || 'FamilyHub User',
+                        avatar: targetDetails?.avatar || '',
+                      },
+                    },
+                    unreadCounts: { [callerUid]: 0, [targetUid]: 0 },
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  },
+                  { ...user, id: callerUid }
+                );
+              })
+            : Promise.resolve();
+
         let directPc: RTCPeerConnection | null = null;
         let offerPayload: { type: string; sdp: string; senderId: string } | undefined;
         const bufferedLocalIce: RTCIceCandidateInit[] = [];
@@ -1227,55 +1297,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           };
         }
 
-        const myRealAvatar = resolveUploadedPhotoUrl(user.avatar || user.profileImage);
-        const callerInfo: CallParticipantInfo = {
-          id: callerUid,
-          name: user.name || user.fullName || fbUser.displayName || 'You',
-          avatar: myRealAvatar,
-          muted: !stream || stream.getAudioTracks().length === 0,
-          videoOff: input.type === 'audio' || !stream || stream.getVideoTracks().length === 0,
-          joinedAt: new Date().toISOString(),
-        };
-
-        const cleanedDetails: Record<string, CallParticipantInfo> = {};
-        Object.entries(input.participantDetails || {}).forEach(([pid, info]) => {
-          cleanedDetails[pid] = {
-            ...info,
-            avatar: resolveUploadedPhotoUrl(info?.avatar),
-          };
-        });
-        cleanedDetails[callerUid] = callerInfo;
-
-        const effectiveFamilyId = input.familyId || 'direct';
-        if (effectiveFamilyId === 'direct' && !input.isGroup && input.chatId && filteredCalleeIds[0]) {
-          const { personalChatService } = await import('../services/personalChatService');
-          const targetUid = filteredCalleeIds[0];
-          const targetDetails = cleanedDetails[targetUid];
-          await personalChatService.ensureParentChatDocReady(
-            {
-              id: input.chatId,
-              familyId: 'direct',
-              isDirectExternal: true,
-              participantIds: [callerUid, targetUid].sort(),
-              participantDetails: {
-                [callerUid]: {
-                  id: callerUid,
-                  name: callerInfo.name,
-                  avatar: callerInfo.avatar,
-                },
-                [targetUid]: {
-                  id: targetUid,
-                  name: targetDetails?.name || input.chatName || 'FamilyHub User',
-                  avatar: targetDetails?.avatar || '',
-                },
-              },
-              unreadCounts: { [callerUid]: 0, [targetUid]: 0 },
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            },
-            { ...user, id: callerUid }
-          );
-        }
+        await ensureDirectParentPromise;
 
         const session = await callService.createCall({
           familyId: effectiveFamilyId,
@@ -1295,14 +1317,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         createdCallId = session.id;
         prevStatusRef.current = session.status;
+        activeCallRef.current = session;
         setActiveCall(session);
 
         if (!input.isGroup && directPc) {
           if (bufferedLocalIce.length > 0) {
             const toFlush = bufferedLocalIce.splice(0, bufferedLocalIce.length);
-            for (const cand of toFlush) {
-              callService.addCandidate(session.id, callerUid, cand).catch(() => {});
-            }
+            void Promise.all(
+              toFlush.map((cand) =>
+                callService.addCandidate(session.id, callerUid, cand).catch(() => {})
+              )
+            );
           }
 
           const unsubCand = callService.subscribeCandidates(session.id, callerUid, async (cand) => {
@@ -1805,6 +1830,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {}
 
     // 2. Stop active camera track BEFORE requesting the other camera (mandatory on iOS/Android)
+    const hadActiveCam = Boolean(localStreamRef.current?.getVideoTracks().length);
     if (localStreamRef.current) {
       localStreamRef.current.getVideoTracks().forEach((old) => {
         try {
@@ -1812,6 +1838,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } catch {}
         localStreamRef.current!.removeTrack(old);
       });
+    }
+    if (hadActiveCam) {
+      await new Promise((r) => setTimeout(r, 40));
     }
 
     let newCam: MediaStream | null = null;
@@ -1887,7 +1916,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await replaceOrAddTrackOnPeers('video', newTrack, localStreamRef.current);
       }
 
-      setFacingMode(nextFacing);
+      const reportedFacing = newTrack.getSettings?.()?.facingMode;
+      const resolvedFacing: 'user' | 'environment' =
+        reportedFacing === 'environment' || reportedFacing === 'user'
+          ? reportedFacing
+          : nextFacing;
+
+      setFacingMode(resolvedFacing);
       setIsVideoOff(false);
       if (activeCallRef.current && myUid) {
         callService.updateParticipantMedia(activeCallRef.current.id, myUid, { videoOff: false });

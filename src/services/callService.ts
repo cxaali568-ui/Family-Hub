@@ -120,7 +120,13 @@ function getAudioCtx(): AudioContext | null {
   }
 }
 
-export function playToneNote(freq: number, durationSec: number, delaySec = 0, gainVal = 0.08, type: OscillatorType = 'sine') {
+export function playToneNote(
+  freq: number,
+  durationSec: number,
+  delaySec = 0,
+  gainVal = 0.05,
+  type: OscillatorType = 'sine'
+) {
   const ctx = getAudioCtx();
   if (!ctx) return;
   try {
@@ -130,40 +136,42 @@ export function playToneNote(freq: number, durationSec: number, delaySec = 0, ga
     osc.type = type;
     osc.frequency.setValueAtTime(freq, start);
 
+    const attack = Math.min(0.035, durationSec * 0.25);
     gain.gain.setValueAtTime(0.0001, start);
-    gain.gain.exponentialRampToValueAtTime(gainVal, start + 0.02);
+    gain.gain.linearRampToValueAtTime(gainVal, start + attack);
     gain.gain.exponentialRampToValueAtTime(0.0001, start + durationSec);
 
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(start);
-    osc.stop(start + durationSec + 0.03);
+    osc.stop(start + durationSec + 0.04);
   } catch {}
 }
 
 export function playRingtonePulse(isIncoming: boolean) {
   if (isIncoming) {
-    // Pleasant warm double chime for incoming call
-    playToneNote(587.33, 0.22, 0, 0.09, 'triangle');
-    playToneNote(880.0, 0.28, 0.14, 0.09, 'triangle');
-    playToneNote(587.33, 0.22, 0.48, 0.08, 'triangle');
-    playToneNote(880.0, 0.3, 0.62, 0.08, 'triangle');
+    // Soft, warm modern marimba-style harmonic arpeggio (C5 - E5 - G5 - B5)
+    playToneNote(523.25, 0.42, 0.0, 0.055, 'sine');
+    playToneNote(1046.5, 0.28, 0.0, 0.015, 'sine');
+    playToneNote(659.25, 0.42, 0.14, 0.055, 'sine');
+    playToneNote(783.99, 0.46, 0.28, 0.06, 'sine');
+    playToneNote(987.77, 0.65, 0.42, 0.05, 'sine');
   } else {
-    // Soft outgoing ringback tone
-    playToneNote(440, 0.45, 0, 0.04, 'sine');
-    playToneNote(480, 0.45, 0.05, 0.03, 'sine');
+    // Gentle low-volume outgoing ringback tone
+    playToneNote(440, 0.55, 0, 0.026, 'sine');
+    playToneNote(480, 0.55, 0.02, 0.02, 'sine');
   }
 }
 
 export function playCallConnectedChime() {
-  playToneNote(523.25, 0.14, 0, 0.07, 'sine');
-  playToneNote(659.25, 0.18, 0.09, 0.07, 'sine');
-  playToneNote(783.99, 0.24, 0.18, 0.08, 'sine');
+  playToneNote(523.25, 0.16, 0, 0.05, 'sine');
+  playToneNote(659.25, 0.2, 0.08, 0.05, 'sine');
+  playToneNote(783.99, 0.26, 0.16, 0.055, 'sine');
 }
 
 export function playCallEndedChime() {
-  playToneNote(493.88, 0.15, 0, 0.06, 'sine');
-  playToneNote(392.0, 0.25, 0.12, 0.06, 'sine');
+  playToneNote(493.88, 0.16, 0, 0.045, 'sine');
+  playToneNote(392.0, 0.26, 0.11, 0.045, 'sine');
 }
 
 export function playSoundboardChime(emoji: string) {

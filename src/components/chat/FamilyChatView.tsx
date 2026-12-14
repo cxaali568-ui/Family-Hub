@@ -24,6 +24,7 @@ import { PersonalConversationView } from './PersonalConversationView';
 import { NewChatModal } from './NewChatModal';
 import { NewGroupModal } from './NewGroupModal';
 import { CameraShareModal } from './CameraShareModal';
+import { ForwardMessageModal, ForwardPayload } from './ForwardMessageModal';
 import {
   ContactProfileInfoModal,
   ContactProfileTarget,
@@ -134,6 +135,7 @@ export const FamilyChatView: React.FC = () => {
     hasNoFamily,
     loadingFamilies,
     setMobileMenuOpen,
+    sidebarCollapsed,
   } = useFamily();
   const { t } = useLanguage();
   const { showError, showSuccess } = useToast();
@@ -181,6 +183,7 @@ export const FamilyChatView: React.FC = () => {
   const [showNewChatModal, setShowNewChatModal] = useState(false);
   const [showNewGroupModal, setShowNewGroupModal] = useState(false);
   const [showCameraModal, setShowCameraModal] = useState(false);
+  const [forwardingPayload, setForwardingPayload] = useState<ForwardPayload | null>(null);
 
   // Directory search from main WhatsApp search input (phone / email / name)
   const [directoryMatches, setDirectoryMatches] = useState<User[]>([]);
@@ -1005,9 +1008,9 @@ export const FamilyChatView: React.FC = () => {
       <aside
         className={`${
           mobileShowThread ? 'hidden md:flex' : 'flex'
-        } w-full md:w-[350px] lg:w-[390px] flex-col border-r border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 h-full overflow-hidden`}
+        } w-full md:w-[290px] lg:w-[330px] xl:w-[375px] flex-col border-r border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 h-full overflow-hidden`}
       >
-        {/* Top Header: Menu (mobile) + Chats + 3-dots + Dark New Chat Button */}
+        {/* Top Header: Menu (mobile / collapsed sidebar) + Chats + 3-dots + Camera Button */}
         <div className="px-3.5 sm:px-4 pt-3 pb-2 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             {showArchivedView ? (
@@ -1023,7 +1026,7 @@ export const FamilyChatView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden p-2 -ml-1.5 rounded-full text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className={`${sidebarCollapsed ? '' : 'lg:hidden '}p-2 -ml-1.5 rounded-full text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer`}
                 title="Navigation Menu"
                 aria-label="Navigation Menu"
               >
@@ -1961,7 +1964,18 @@ export const FamilyChatView: React.FC = () => {
             />
 
             {/* Family Messages Stream */}
-            <div ref={chatContainerRef} className="flex-1 overflow-y-auto px-3 sm:px-4 py-3 space-y-1">
+            <div
+              ref={chatContainerRef}
+              onClick={(e) => {
+                if (
+                  !(e.target as HTMLElement)?.closest('textarea, input') &&
+                  document.activeElement instanceof HTMLTextAreaElement
+                ) {
+                  document.activeElement.blur();
+                }
+              }}
+              className="flex-1 overflow-y-auto px-3 sm:px-4 py-3 space-y-1"
+            >
               {loadingMessages ? (
                 <LoadingState message="Loading family messages..." />
               ) : filteredMessages.length === 0 ? (
@@ -2047,6 +2061,12 @@ export const FamilyChatView: React.FC = () => {
                         onDeleteMessage={handleDeleteMessage}
                         onDeleteMessageForMe={handleDeleteMessageForMe}
                         onPreviewAttachment={(att) => setPreviewAttachment(att)}
+                        onForward={(m) =>
+                          setForwardingPayload({
+                            text: m.text || '',
+                            attachments: m.attachments,
+                          })
+                        }
                         isImportant={isImportant}
                         onToggleImportant={handleToggleImportant}
                         currentUserId={myUid || user?.id || ''}
@@ -2443,6 +2463,12 @@ export const FamilyChatView: React.FC = () => {
         onClose={() => setShowCameraModal(false)}
         personalChats={personalChats}
         chatRoomId={chatRoomId}
+      />
+
+      <ForwardMessageModal
+        isOpen={Boolean(forwardingPayload)}
+        payload={forwardingPayload}
+        onClose={() => setForwardingPayload(null)}
       />
 
       <UserProfileModal isOpen={profileModalOpen} onClose={() => setProfileModalOpen(false)} />

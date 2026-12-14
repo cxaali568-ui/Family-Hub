@@ -212,6 +212,7 @@ export interface Attachment {
   url: string;
   previewUrl?: string;
   stickerMeta?: StickerMeta;
+  viewOnce?: boolean;
 }
 
 export interface Reaction {

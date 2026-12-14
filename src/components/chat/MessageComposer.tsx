@@ -9,7 +9,6 @@ import {
   Keyboard,
   Loader2,
   Mic,
-  Trash2,
   Camera,
   Sparkles,
   Video,
@@ -19,7 +18,10 @@ import { chatService } from '../../services/chatService';
 import { StickerEmojiTray } from './StickerEmojiTray';
 import { AIChatMagicPopover } from './AIChatMagicPopover';
 import { CameraShareModal } from './CameraShareModal';
+import { WhatsAppRecordingBar } from './WhatsAppRecordingBar';
+import { WhatsAppImageEditorModal } from './WhatsAppImageEditorModal';
 import { useBackButtonClose, useClickOutside } from '../../hooks/useOverlayDismiss';
+import { useWhatsAppVoiceRecorder } from '../../hooks/useWhatsAppVoiceRecorder';
 
 interface MessageComposerProps {
   chatRoomId: string;
@@ -52,23 +54,68 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
   const [showTray, setShowTray] = useState(false);
   const [showAIMagic, setShowAIMagic] = useState(false);
   const [showDirectCamera, setShowDirectCamera] = useState(false);
+  const [pendingEditorImage, setPendingEditorImage] = useState<File | null>(null);
 
   // Voice-to-Text speech dictation state
   const [isListeningSpeech, setIsListeningSpeech] = useState(false);
   const speechRecRef = useRef<any>(null);
 
-  // Voice recording state
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const recordingTimerRef = useRef<any>(null);
-
   const composerWrapperRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const typingTimerRef = useRef<any>(null);
+
+  const {
+    isRecording,
+    isLocked: isRecordingLocked,
+    isPaused: isRecordingPaused,
+    viewOnce: voiceViewOnce,
+    seconds: recordingSeconds,
+    stream: recordingStream,
+    dragOffset: recordingDragOffset,
+    handleMicPointerDown,
+    togglePause: togglePauseVoiceRecording,
+    toggleViewOnce: toggleVoiceViewOnce,
+    cancelRecording: cancelVoiceRecording,
+    sendRecording: stopAndSendVoiceRecording,
+  } = useWhatsAppVoiceRecorder({
+    textareaRef,
+    onError: (msg) => setUploadError(msg),
+    onSendBlob: async (audioBlob, duration, { viewOnce }) => {
+      setIsUploading(true);
+      setUploadPercent(0);
+      try {
+        const audioAttachment = await chatService.uploadVoiceMessage({
+          familyId,
+          chatRoomId,
+          blob: audioBlob,
+          durationSeconds: duration,
+          onProgress: (pct) => setUploadPercent(pct),
+        });
+        if (viewOnce) {
+          audioAttachment.viewOnce = true;
+        }
+        await onSendMessage(
+          `🎙️ Voice Message (${Math.round(duration)}s)`,
+          replyingTo
+            ? {
+                id: replyingTo.id,
+                senderName: replyingTo.senderName,
+                text: replyingTo.text.slice(0, 80),
+              }
+            : undefined,
+          [audioAttachment]
+        );
+        onCancelReply();
+      } catch (err: any) {
+        console.error('Failed to upload/send voice message:', err);
+        setUploadError('Failed to send voice message. Please retry.');
+      } finally {
+        setIsUploading(false);
+        setUploadPercent(0);
+      }
+    },
+  });
 
   useClickOutside(
     composerWrapperRef,
@@ -95,10 +142,6 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
     return () => {
       chatService.setTyping(chatRoomId, currentUser, false);
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-      if (audioStreamRef.current) {
-        audioStreamRef.current.getTracks().forEach((track) => track.stop());
-      }
       if (speechRecRef.current) {
         try {
           speechRecRef.current.stop();
@@ -202,6 +245,12 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
       return;
     }
 
+    if (file.type.startsWith('image/')) {
+      setPendingEditorImage(file);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
     setUploadError('');
     setIsUploading(true);
     setUploadPercent(0);
@@ -221,6 +270,28 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
       setIsUploading(false);
       setUploadPercent(0);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handlePasteMedia = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (items) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            setPendingEditorImage(file);
+            return;
+          }
+        }
+      }
+    }
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0 && files[0].type.startsWith('image/')) {
+      e.preventDefault();
+      setPendingEditorImage(files[0]);
     }
   };
 
@@ -292,130 +363,11 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
     }
   };
 
-  // ================= Voice Message Recording =================
-  const startVoiceRecording = async () => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setUploadError('Voice recording is not supported in this browser.');
-      return;
-    }
-
-    try {
-      setUploadError('');
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioStreamRef.current = stream;
-      audioChunksRef.current = [];
-
-      const options: MediaRecorderOptions = {};
-      if (MediaRecorder.isTypeSupported('audio/webm')) {
-        options.mimeType = 'audio/webm';
-      } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
-        options.mimeType = 'audio/mp4';
-      }
-
-      const recorder = new MediaRecorder(stream, options);
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.start(200);
-      setIsRecording(true);
-      setRecordingSeconds(0);
-
-      recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds((prev) => prev + 1);
-      }, 1000);
-    } catch (err: any) {
-      console.error('Microphone access denied:', err);
-      setUploadError('Microphone access denied. Please grant permission to record audio.');
-    }
-  };
-
-  const cancelVoiceRecording = () => {
-    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-    if (audioStreamRef.current) {
-      audioStreamRef.current.getTracks().forEach((track) => track.stop());
-    }
-    setIsRecording(false);
-    setRecordingSeconds(0);
-    audioChunksRef.current = [];
-  };
-
-  const stopAndSendVoiceRecording = async () => {
-    if (!mediaRecorderRef.current) return;
-    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-
-    const duration = recordingSeconds;
-    const recorder = mediaRecorderRef.current;
-
-    setIsRecording(false);
-    setIsUploading(true);
-    setUploadPercent(0);
-
-    recorder.onstop = async () => {
-      if (audioStreamRef.current) {
-        audioStreamRef.current.getTracks().forEach((track) => track.stop());
-      }
-
-      const mimeType = recorder.mimeType || 'audio/webm';
-      const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
-
-      if (audioBlob.size < 100) {
-        setUploadError('Recorded audio was too short.');
-        setIsUploading(false);
-        return;
-      }
-
-      try {
-        const audioAttachment = await chatService.uploadVoiceMessage({
-          familyId,
-          chatRoomId,
-          blob: audioBlob,
-          durationSeconds: duration,
-          onProgress: (pct) => setUploadPercent(pct),
-        });
-
-        await onSendMessage(
-          `🎙️ Voice Message (${Math.round(duration)}s)`,
-          replyingTo
-            ? {
-                id: replyingTo.id,
-                senderName: replyingTo.senderName,
-                text: replyingTo.text.slice(0, 80),
-              }
-            : undefined,
-          [audioAttachment]
-        );
-        onCancelReply();
-      } catch (err: any) {
-        console.error('Failed to upload/send voice message:', err);
-        setUploadError('Failed to send voice message. Please retry.');
-      } finally {
-        setIsUploading(false);
-        setUploadPercent(0);
-        setRecordingSeconds(0);
-        audioChunksRef.current = [];
-      }
-    };
-
-    recorder.stop();
-  };
-
-  const formatTimer = (sec: number) => {
-    const mins = Math.floor(sec / 60);
-    const remainder = sec % 60;
-    return `${mins.toString().padStart(2, '0')}:${remainder.toString().padStart(2, '0')}`;
-  };
 
   return (
     <div
       ref={composerWrapperRef}
+      onPaste={handlePasteMedia}
       className="border-t border-slate-200/80 dark:border-slate-800 bg-slate-100/90 dark:bg-slate-900/95 backdrop-blur-md shrink-0 relative"
     >
       <div className="p-2.5 sm:p-3">
@@ -513,171 +465,160 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
           </div>
         )}
 
-        {/* Active Voice Recording Bar OR Screenshot-Matched Pill Composer */}
-        {isRecording ? (
-          <div className="flex items-center justify-between bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 p-2.5 rounded-2xl animate-in fade-in">
-            <div className="flex items-center gap-3">
-              <span className="relative flex h-3.5 w-3.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-rose-600" />
-              </span>
-              <span className="text-xs font-bold text-rose-700 dark:text-rose-300">
-                Recording Voice Note:
-              </span>
-              <span className="font-mono text-sm font-extrabold text-rose-800 dark:text-rose-200 tabular-nums">
-                {formatTimer(recordingSeconds)}
-              </span>
-            </div>
+        {/* Active Voice Recording Bar (WhatsApp Style) */}
+        {isRecording && (
+          <WhatsAppRecordingBar
+            stream={recordingStream}
+            seconds={recordingSeconds}
+            isLocked={isRecordingLocked}
+            isPaused={isRecordingPaused}
+            viewOnce={voiceViewOnce}
+            dragOffset={recordingDragOffset}
+            onTogglePause={togglePauseVoiceRecording}
+            onToggleViewOnce={toggleVoiceViewOnce}
+            onCancel={cancelVoiceRecording}
+            onSend={stopAndSendVoiceRecording}
+          />
+        )}
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={cancelVoiceRecording}
-                className="p-2 rounded-xl text-slate-500 hover:text-rose-600 hover:bg-white dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                title="Cancel recording"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={stopAndSendVoiceRecording}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer active:scale-95 transition-all"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>Send Voice</span>
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-end gap-2">
-            {/* Hidden File Input */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx"
-              onChange={handleFileSelect}
-              className="hidden"
+        {/* Pill Composer kept mounted in DOM while recording so mobile keyboard stays open until lowered */}
+        <div
+          className={
+            isRecording
+              ? 'fixed bottom-0 left-0 w-px h-px opacity-0 pointer-events-none overflow-hidden'
+              : 'flex items-end gap-2'
+          }
+          aria-hidden={isRecording}
+        >
+          {/* Hidden File Input */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx"
+            onChange={handleFileSelect}
+            className="hidden"
+          />
+
+          {/* Pill Capsule matching screenshot: [Emoji/Keyboard] [Message...] [AI] [Paperclip] [Camera] */}
+          <div className="flex-1 flex items-center gap-0.5 sm:gap-1 bg-white dark:bg-slate-800 rounded-full border border-slate-200 dark:border-slate-700 px-2 sm:px-3 py-1 shadow-xs focus-within:ring-2 focus-within:ring-emerald-500/30 min-w-0">
+            {/* 1. Emoji / GIF / Stickers Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowTray((v) => !v);
+                setShowAIMagic(false);
+              }}
+              className={`p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
+                showTray
+                  ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50'
+                  : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+              title="Emojis, GIFs & Funny Stickers"
+              aria-label="Open Emoji and Sticker tray"
+            >
+              {showTray ? <Keyboard className="w-5 h-5" /> : <Smile className="w-5 h-5" />}
+            </button>
+
+            {/* 2. Center Message Input */}
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={text}
+              onChange={handleTextChange}
+              onKeyDown={handleKeyDown}
+              onFocus={() => {
+                setShowAIMagic(false);
+                setShowTray(false);
+              }}
+              onClick={() => {
+                setShowAIMagic(false);
+                setShowTray(false);
+              }}
+              placeholder="Message"
+              className="flex-1 min-w-0 bg-transparent border-0 outline-none focus:outline-none focus:ring-0 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 text-sm py-1.5 px-1 resize-none max-h-32 min-h-[38px] leading-snug"
             />
 
-            {/* Pill Capsule matching screenshot: [Emoji/Keyboard] [Message...] [AI] [Paperclip] [Camera] */}
-            <div className="flex-1 flex items-center gap-0.5 sm:gap-1 bg-white dark:bg-slate-800 rounded-full border border-slate-200 dark:border-slate-700 px-2 sm:px-3 py-1 shadow-xs focus-within:ring-2 focus-within:ring-emerald-500/30 min-w-0">
-              {/* 1. Emoji / GIF / Stickers Toggle */}
-              <button
-                type="button"
-                onClick={() => {
-                  setShowTray((v) => !v);
-                  setShowAIMagic(false);
-                }}
-                className={`p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
-                  showTray
-                    ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50'
-                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-                }`}
-                title="Emojis, GIFs & Funny Stickers"
-                aria-label="Open Emoji and Sticker tray"
-              >
-                {showTray ? <Keyboard className="w-5 h-5" /> : <Smile className="w-5 h-5" />}
-              </button>
+            {/* 3. Smart AI Helper Icon */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowAIMagic((v) => !v);
+                setShowTray(false);
+              }}
+              className={`p-1.5 sm:p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
+                showAIMagic
+                  ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60'
+                  : 'text-indigo-500/80 hover:text-indigo-600 dark:text-indigo-400'
+              }`}
+              title="AI Smart Replies, Polish, Translate & Voice-to-Text"
+              aria-label="Smart AI Assist"
+            >
+              <Sparkles className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+            </button>
 
-              {/* 2. Center Message Input */}
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={text}
-                onChange={handleTextChange}
-                onKeyDown={handleKeyDown}
-                onFocus={() => {
-                  setShowAIMagic(false);
-                  setShowTray(false);
-                }}
-                onClick={() => {
-                  setShowAIMagic(false);
-                  setShowTray(false);
-                }}
-                placeholder="Message"
-                className="flex-1 min-w-0 bg-transparent border-0 outline-none focus:outline-none focus:ring-0 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 text-sm py-1.5 px-1 resize-none max-h-32 min-h-[38px] leading-snug"
-              />
+            {/* 4. Paperclip Attachment & Camera Inside Input Pill (hidden while typing so box stays clean) */}
+            {text.length === 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isUploading}
+                  className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                  title="Attach file, photo or video"
+                  aria-label="Attach file"
+                >
+                  <Paperclip className="w-5 h-5 -rotate-45" />
+                </button>
 
-              {/* 3. Smart AI Helper Icon */}
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAIMagic((v) => !v);
-                  setShowTray(false);
-                }}
-                className={`p-1.5 sm:p-2 rounded-full transition-colors cursor-pointer shrink-0 ${
-                  showAIMagic
-                    ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60'
-                    : 'text-indigo-500/80 hover:text-indigo-600 dark:text-indigo-400'
-                }`}
-                title="AI Smart Replies, Polish, Translate & Voice-to-Text"
-                aria-label="Smart AI Assist"
-              >
-                <Sparkles className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
-              </button>
-
-              {/* 4. Paperclip Attachment & Camera Inside Input Pill (hidden while typing so box stays clean) */}
-              {text.length === 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={isUploading}
-                    className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
-                    title="Attach file, photo or video"
-                    aria-label="Attach file"
-                  >
-                    <Paperclip className="w-5 h-5 -rotate-45" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowDirectCamera(true)}
-                    disabled={isUploading}
-                    className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
-                    title="Camera: Snap photo or record video"
-                    aria-label="Open camera"
-                  >
-                    <Camera className="w-5 h-5" />
-                  </button>
-                </>
-              )}
-            </div>
-
-            {/* Outside Right Circular Green Action Button: Mic (when empty) or Send (when typing) */}
-            {text.trim().length === 0 && pendingAttachments.length === 0 ? (
-              <button
-                type="button"
-                onClick={startVoiceRecording}
-                disabled={isUploading}
-                className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40"
-                title="Record voice note"
-                aria-label="Record voice note"
-              >
-                <Mic className="w-5 h-5" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSend}
-                disabled={isUploading || isSending}
-                className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                title="Send message"
-                aria-label="Send message"
-              >
-                {isSending ? (
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                ) : (
-                  <Send className="w-5 h-5 translate-x-0.5" />
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDirectCamera(true)}
+                  disabled={isUploading}
+                  className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                  title="Camera: Snap photo or record video"
+                  aria-label="Open camera"
+                >
+                  <Camera className="w-5 h-5" />
+                </button>
+              </>
             )}
           </div>
-        )}
+
+          {/* Outside Right Circular Green Action Button: Mic (hold/slide/tap) or Send */}
+          {text.trim().length === 0 && pendingAttachments.length === 0 ? (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={handleMicPointerDown}
+              disabled={isUploading}
+              style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
+              className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40 select-none"
+              title="Hold to record, slide up to lock, slide left to cancel"
+              aria-label="Record voice note"
+            >
+              <Mic className="w-5 h-5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleSend}
+              disabled={isUploading || isSending}
+              className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title="Send message"
+              aria-label="Send message"
+            >
+              {isSending ? (
+                <Loader2 className="w-5 h-5 animate-spin" />
+              ) : (
+                <Send className="w-5 h-5 translate-x-0.5" />
+              )}
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Expandable Emoji / GIF / Funny Stickers Tray matching screenshot */}
-      {showTray && !isRecording && (
+      {/* Expandable Emoji / GIF / Funny Stickers Tray */}
+      {showTray && (
         <StickerEmojiTray
           onInsertEmoji={handleInsertEmoji}
           onBackspace={handleBackspace}
@@ -693,6 +634,20 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
         chatRoomId={chatRoomId}
         directTargetLabel={familyName}
         onCaptureDirect={handleDirectCameraSend}
+      />
+
+      {/* WhatsApp Image Editor for Picked / Pasted Photos */}
+      <WhatsAppImageEditorModal
+        isOpen={Boolean(pendingEditorImage)}
+        file={pendingEditorImage}
+        initialCaption={text}
+        targetLabel={familyName}
+        onClose={() => setPendingEditorImage(null)}
+        onSend={async (editedFile, captionText) => {
+          await handleDirectCameraSend(editedFile, captionText);
+          if (captionText === text) setText('');
+          setPendingEditorImage(null);
+        }}
       />
     </div>
   );

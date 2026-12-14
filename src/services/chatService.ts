@@ -151,6 +151,7 @@ class ChatService {
       url: att.url,
       previewUrl: att.previewUrl || null,
       ...(att.stickerMeta ? { stickerMeta: att.stickerMeta } : {}),
+      ...(att.viewOnce ? { viewOnce: true } : {}),
     })) || null;
 
     const messageData = {

@@ -95,6 +95,10 @@ self.addEventListener('notificationclick', function (event) {
   const callId = data.callId;
   notification.close();
 
+  const targetUrl = callId
+    ? `/?incomingCall=${encodeURIComponent(callId)}&callAction=${encodeURIComponent(action)}`
+    : data.url || '/';
+
   event.waitUntil(
     self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
@@ -102,20 +106,24 @@ self.addEventListener('notificationclick', function (event) {
         for (let i = 0; i < clientList.length; i++) {
           const client = clientList[i];
           if ('focus' in client) {
-            client.focus();
-            if (callId) {
-              client.postMessage({
-                type: 'CALL_NOTIFICATION_ACTION',
-                callId,
-                action,
-              });
-            }
-            return;
+            return Promise.resolve(client.focus()).then(function (focusedClient) {
+              const target = focusedClient || client;
+              if (callId && target && typeof target.postMessage === 'function') {
+                target.postMessage({
+                  type: 'CALL_NOTIFICATION_ACTION',
+                  callId,
+                  action,
+                });
+              }
+              return target;
+            });
           }
         }
-        const targetUrl = callId
-          ? `/?incomingCall=${encodeURIComponent(callId)}&callAction=${encodeURIComponent(action)}`
-          : data.url || '/';
+        if (self.clients.openWindow) {
+          return self.clients.openWindow(targetUrl);
+        }
+      })
+      .catch(function () {
         if (self.clients.openWindow) {
           return self.clients.openWindow(targetUrl);
         }
