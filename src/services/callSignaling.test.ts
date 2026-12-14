@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { getIceConfig, hasTurnServerConfigured, getPeerPairId } from './callService';
+import {
+  getIceConfig,
+  hasTurnServerConfigured,
+  getPeerPairId,
+  resolveUploadedPhotoUrl,
+} from './callService';
+import { isPushNotificationSupported } from './pushNotificationService';
 
 describe('WebRTC Call ICE & Signaling Helpers', () => {
   afterEach(() => {
@@ -37,6 +43,17 @@ describe('WebRTC Call ICE & Signaling Helpers', () => {
   it('computes deterministic pair IDs for group mesh peers', () => {
     expect(getPeerPairId('uid_b', 'uid_a')).toBe('uid_a__uid_b');
     expect(getPeerPairId('uid_a', 'uid_b')).toBe('uid_a__uid_b');
+  });
+
+  it('keeps real uploaded profile photos and filters out DiceBear initials placeholders', () => {
+    expect(resolveUploadedPhotoUrl('https://firebasestorage.googleapis.com/v0/b/app/o/avatar.jpg')).toBe(
+      'https://firebasestorage.googleapis.com/v0/b/app/o/avatar.jpg'
+    );
+    expect(resolveUploadedPhotoUrl('data:image/jpeg;base64,abc123')).toBe('data:image/jpeg;base64,abc123');
+    expect(resolveUploadedPhotoUrl('https://api.dicebear.com/7.x/initials/svg?seed=Ali')).toBe('');
+    expect(resolveUploadedPhotoUrl('')).toBe('');
+    expect(resolveUploadedPhotoUrl(undefined)).toBe('');
+    expect(typeof isPushNotificationSupported()).toBe('boolean');
   });
 
   it('simulates 1:1 ICE candidate buffering, callee transceiver binding, and bidirectional renegotiation', async () => {

@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   setDoc,
   updateDoc,
   addDoc,
@@ -89,6 +90,13 @@ function sanitize<T extends Record<string, any>>(obj: T): T {
 
 export function getPeerPairId(uidA: string, uidB: string): string {
   return [uidA, uidB].sort().join('__');
+}
+
+export function resolveUploadedPhotoUrl(url?: string): string {
+  const raw = (url || '').trim();
+  if (!raw) return '';
+  if (raw.includes('api.dicebear.com/7.x/initials')) return '';
+  return raw;
 }
 
 // ============================================================
@@ -483,6 +491,118 @@ export const callService = {
         }
       },
       (err) => console.warn('Call doc subscription error:', err)
+    );
+  },
+
+  async getCallById(callId: string): Promise<CallSession | null> {
+    if (!callId) return null;
+    try {
+      const snap = await getDoc(doc(db, 'calls', callId));
+      return snap.exists() ? (snap.data() as CallSession) : null;
+    } catch (err) {
+      console.warn('getCallById error:', err);
+      return null;
+    }
+  },
+
+  async fetchParticipantAvatars(uids: string[]): Promise<Record<string, string>> {
+    const unique = Array.from(new Set(uids.filter(Boolean)));
+    const result: Record<string, string> = {};
+    await Promise.all(
+      unique.map(async (uid) => {
+        try {
+          const snap = await getDoc(doc(db, 'userDirectory', uid));
+          if (snap.exists()) {
+            const raw = resolveUploadedPhotoUrl((snap.data() as any)?.avatar);
+            if (raw) result[uid] = raw;
+          }
+        } catch {}
+      })
+    );
+    return result;
+  },
+
+  async inviteUserToCall(params: {
+    call: CallSession;
+    inviterUid: string;
+    inviterName: string;
+    target: { id: string; name: string; avatar?: string };
+  }): Promise<void> {
+    const { call, inviterUid, inviterName, target } = params;
+    const now = new Date().toISOString();
+    const cleanedAvatar = resolveUploadedPhotoUrl(target.avatar);
+
+    await updateDoc(doc(db, 'calls', call.id), {
+      [`participantDetails.${target.id}`]: sanitize({
+        id: target.id,
+        name: target.name || 'Family Member',
+        avatar: cleanedAvatar,
+      }),
+      updatedAt: now,
+    }).catch(() => {});
+
+    const notifId = `callinv_${call.id}_${target.id}_${Date.now()}`;
+    const payload: Record<string, any> = {
+      id: notifId,
+      recipientUserId: target.id,
+      type: 'family_event',
+      title: `${inviterName} invited you to a ${call.type === 'video' ? 'video' : 'voice'} call`,
+      message: call.chatName ? `Join "${call.chatName}" on FamilyHub` : 'Tap to join call',
+      relatedEntityType: 'call',
+      relatedEntityId: call.id,
+      createdAt: now,
+      readAt: null,
+    };
+
+    if (call.familyId && call.familyId !== 'direct') {
+      payload.familyId = call.familyId;
+    } else if (call.chatId) {
+      payload.relatedEntityType = 'personal_chat';
+      payload.relatedEntityId = call.chatId;
+      payload.callId = call.id;
+    }
+
+    await setDoc(doc(db, 'notifications', notifId), sanitize(payload));
+  },
+
+  subscribeCallInvites(
+    userId: string,
+    onInviteCallIds: (callIds: string[]) => void
+  ) {
+    const uid = auth.currentUser?.uid || userId;
+    if (!uid) {
+      onInviteCallIds([]);
+      return () => {};
+    }
+
+    const q = query(
+      collection(db, 'notifications'),
+      where('recipientUserId', '==', uid)
+    );
+
+    return onSnapshot(
+      q,
+      (snap) => {
+        const nowMs = Date.now();
+        const ids: string[] = [];
+        snap.docs.forEach((d) => {
+          const data = d.data() as any;
+          if (data.readAt) return;
+          const callId =
+            data.relatedEntityType === 'call'
+              ? data.relatedEntityId
+              : typeof data.callId === 'string'
+              ? data.callId
+              : null;
+          if (!callId) return;
+          const createdMs = new Date(data.createdAt).getTime();
+          if (!isNaN(createdMs) && nowMs - createdMs < 90_000) {
+            ids.push(callId);
+          }
+        });
+        onInviteCallIds(Array.from(new Set(ids)));
+      },
+      (err) => console.warn('Call invite subscription notice:', err)
     );
   },
 

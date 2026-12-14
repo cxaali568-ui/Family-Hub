@@ -63,6 +63,7 @@ export default defineConfig(() => {
         workbox: {
           // Safe offline behavior: Cache only static assets (js, css, html, fonts, icons)
           // Strictly excludes private API responses, auth, and database requests
+          importScripts: ['/sw-notifications.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: '/index.html',

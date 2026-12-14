@@ -3,7 +3,7 @@ import React from 'react';
 interface AvatarProps {
   src?: string;
   name: string;
-  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl';
   status?: 'online' | 'away' | 'offline';
   className?: string;
 }
@@ -17,9 +17,16 @@ export const Avatar: React.FC<AvatarProps> = ({
 }) => {
   const [imageError, setImageError] = React.useState(false);
 
+  const normalizedSrc = React.useMemo(() => {
+    const raw = (src || '').trim();
+    if (!raw) return '';
+    if (raw.includes('api.dicebear.com/7.x/initials')) return '';
+    return raw;
+  }, [src]);
+
   React.useEffect(() => {
     setImageError(false);
-  }, [src]);
+  }, [normalizedSrc]);
 
   const sizeClasses = {
     xs: 'w-6 h-6 text-[10px]',
@@ -27,6 +34,8 @@ export const Avatar: React.FC<AvatarProps> = ({
     md: 'w-10 h-10 text-sm font-semibold',
     lg: 'w-12 h-12 text-base font-semibold',
     xl: 'w-16 h-16 text-xl font-bold',
+    '2xl': 'w-24 h-24 sm:w-28 sm:h-28 text-2xl font-bold',
+    '3xl': 'w-28 h-28 sm:w-36 sm:h-36 text-3xl font-bold',
   };
 
   const statusDotSizes = {
@@ -35,6 +44,8 @@ export const Avatar: React.FC<AvatarProps> = ({
     md: 'w-2.5 h-2.5',
     lg: 'w-3 h-3',
     xl: 'w-3.5 h-3.5',
+    '2xl': 'w-4 h-4',
+    '3xl': 'w-5 h-5',
   };
 
   const statusColors = {
@@ -67,10 +78,11 @@ export const Avatar: React.FC<AvatarProps> = ({
 
   return (
     <div className={`relative inline-block shrink-0 select-none ${className}`}>
-      {src && !imageError ? (
+      {normalizedSrc && !imageError ? (
         <img
-          src={src}
+          src={normalizedSrc}
           alt={safeName}
+          referrerPolicy="no-referrer"
           loading="lazy"
           decoding="async"
           onError={() => setImageError(true)}
