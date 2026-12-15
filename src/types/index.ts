@@ -1618,4 +1618,29 @@ export type PersonalNavRoute =
   | 'reports'
   | 'settings';
 
+export type FamilyStatusKind = 'text' | 'image' | 'video' | 'audio';
+
+export interface FamilyStatusViewer {
+  userId: string;
+  userName: string;
+  userAvatar?: string;
+  viewedAt: string;
+}
+
+export interface FamilyStatus {
+  id: string;
+  familyId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar?: string;
+  kind: FamilyStatusKind;
+  text?: string;
+  mediaUrl?: string;
+  bgColor?: string;
+  createdAt: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  viewers: Record<string, FamilyStatusViewer>;
+}
+
 export * from './support';

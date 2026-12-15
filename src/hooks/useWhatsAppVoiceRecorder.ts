@@ -107,6 +107,8 @@ export function useWhatsAppVoiceRecorder({
     keepKeyboardIfOpen();
   }, [keepKeyboardIfOpen, resetState]);
 
+  const selectedMimeRef = useRef<string>('audio/webm');
+
   const sendRecording = useCallback(() => {
     const rec = mediaRecorderRef.current;
     if (!rec) {
@@ -117,10 +119,12 @@ export function useWhatsAppVoiceRecorder({
 
     const duration = secondsRef.current;
     const useViewOnce = viewOnceRef.current;
-    const mimeType = rec.mimeType || 'audio/webm';
 
     const finalizeAndSend = async () => {
-      const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
+      const firstChunkType = audioChunksRef.current[0]?.type;
+      const resolvedMime =
+        rec.mimeType || firstChunkType || selectedMimeRef.current || 'audio/webm';
+      const audioBlob = new Blob(audioChunksRef.current, { type: resolvedMime });
       resetState();
 
       if (audioBlob.size < 120) {
@@ -143,6 +147,11 @@ export function useWhatsAppVoiceRecorder({
       finalizeAndSend();
     };
     try {
+      if (rec.state === 'recording' && typeof rec.requestData === 'function') {
+        try {
+          rec.requestData();
+        } catch {}
+      }
       rec.stop();
     } catch {
       finalizeAndSend();
@@ -184,12 +193,38 @@ export function useWhatsAppVoiceRecorder({
 
       if (isRecordingRef.current) return;
 
+      // Pause any playing voice note or TTS read-aloud before opening mic
+      try {
+        window.dispatchEvent(new CustomEvent('familyhub:stop-playback'));
+      } catch {}
+
       gestureCancelledRef.current = false;
       isLockedRef.current = lockImmediately;
       setIsLocked(lockImmediately);
 
       try {
-        const mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const speechConstraints: MediaTrackConstraints = {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 48000 },
+          sampleSize: { ideal: 16 },
+        };
+
+        let mediaStream: MediaStream;
+        try {
+          mediaStream = await navigator.mediaDevices.getUserMedia({ audio: speechConstraints });
+        } catch (constraintErr: any) {
+          if (
+            constraintErr?.name === 'OverconstrainedError' ||
+            constraintErr?.name === 'TypeError'
+          ) {
+            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          } else {
+            throw constraintErr;
+          }
+        }
 
         // Restore keyboard focus right after permission/getUserMedia if user had keyboard open
         keepKeyboardIfOpen();
@@ -202,14 +237,40 @@ export function useWhatsAppVoiceRecorder({
         audioStreamRef.current = mediaStream;
         audioChunksRef.current = [];
 
-        const options: MediaRecorderOptions = {};
-        if (MediaRecorder.isTypeSupported('audio/webm')) {
-          options.mimeType = 'audio/webm';
-        } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
-          options.mimeType = 'audio/mp4';
-        }
+        const preferredMimes = [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/mp4;codecs=mp4a.40.2',
+          'audio/mp4',
+          'audio/ogg;codecs=opus',
+        ];
+        const chosenMime =
+          typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+            ? preferredMimes.find((m) => MediaRecorder.isTypeSupported(m)) || ''
+            : '';
 
-        const recorder = new MediaRecorder(mediaStream, options);
+        selectedMimeRef.current = chosenMime || 'audio/webm';
+
+        const optionsWithBitrate: MediaRecorderOptions = {
+          audioBitsPerSecond: 64000,
+          ...(chosenMime ? { mimeType: chosenMime } : {}),
+        };
+
+        let recorder: MediaRecorder;
+        try {
+          recorder = new MediaRecorder(mediaStream, optionsWithBitrate);
+        } catch {
+          try {
+            recorder = chosenMime
+              ? new MediaRecorder(mediaStream, { mimeType: chosenMime })
+              : new MediaRecorder(mediaStream);
+          } catch {
+            recorder = new MediaRecorder(mediaStream);
+          }
+        }
+        if (recorder.mimeType) {
+          selectedMimeRef.current = recorder.mimeType;
+        }
         mediaRecorderRef.current = recorder;
 
         recorder.ondataavailable = (event) => {
@@ -218,7 +279,8 @@ export function useWhatsAppVoiceRecorder({
           }
         };
 
-        recorder.start(150);
+        // Larger timeslice avoids fragmented headers/crackling on mobile encoders
+        recorder.start(1000);
         isRecordingRef.current = true;
         isPausedRef.current = false;
         secondsRef.current = 0;
@@ -252,10 +314,21 @@ export function useWhatsAppVoiceRecorder({
             setSeconds(secondsRef.current);
           }
         }, 1000);
-      } catch (err) {
-        console.warn('Microphone access denied:', err);
+      } catch (err: any) {
+        console.warn('Microphone capture error:', err);
         resetState();
-        onError('Please allow microphone permission to record voice notes.');
+        const errName = err?.name || '';
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          onError('Microphone permission denied. Allow mic access in browser settings.');
+        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          onError('No microphone found on this device.');
+        } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+          onError('Microphone is busy in another app or call.');
+        } else if (errName === 'SecurityError') {
+          onError('Voice recording requires a secure HTTPS connection.');
+        } else {
+          onError('Please allow microphone permission to record voice notes.');
+        }
       }
     },
     [keepKeyboardIfOpen, onError, resetState]

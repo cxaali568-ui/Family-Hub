@@ -37,12 +37,22 @@ import {
   Bell,
   Share2,
   Volume2,
+  Music,
+  Play,
+  Square,
+  Upload,
 } from 'lucide-react';
 import { PWAInstallPrompt } from '../ui/PWAInstallPrompt';
 import { useNotifications } from '../../context/NotificationContext';
 import { HelpSupportCenter } from '../support/HelpSupportCenter';
 import { AdminSupportDashboard } from '../support/AdminSupportDashboard';
 import { PrivacyPolicyModal } from '../support/PrivacyPolicyModal';
+import {
+  DEFAULT_RINGTONE_PRESETS,
+  RingtonePreference,
+  RingtonePresetId,
+  ringtoneService,
+} from '../../services/ringtoneService';
 
 export const SettingsView: React.FC = () => {
   const { language, setLanguage, t, supportedLanguages, currentLanguageMeta } = useLanguage();
@@ -134,6 +144,115 @@ export const SettingsView: React.FC = () => {
     setTestAlertSent(true);
     await sendTestNotification();
     setTimeout(() => setTestAlertSent(false), 3000);
+  };
+
+  // Call Ringtone Preference State
+  const [ringtonePref, setRingtonePref] = useState<RingtonePreference>(() =>
+    ringtoneService.getPreference(user?.id)
+  );
+  const [isPreviewingRingtone, setIsPreviewingRingtone] = useState(false);
+  const [customPreviewClip, setCustomPreviewClip] = useState<{
+    url: string;
+    mediaType: 'audio' | 'video';
+    fileName: string;
+  } | null>(null);
+  const [ringtoneError, setRingtoneError] = useState<string | null>(null);
+  const [ringtoneSaving, setRingtoneSaving] = useState(false);
+  const [ringtoneUploadPct, setRingtoneUploadPct] = useState(0);
+  const ringtoneInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    ringtoneService.syncFromCloud(user?.id, currentFamily?.id).then((pref) => {
+      if (active) setRingtonePref(pref);
+    });
+    const unsub = ringtoneService.subscribe(() => {
+      if (active) setRingtonePref(ringtoneService.getPreference(user?.id));
+    });
+    return () => {
+      active = false;
+      unsub();
+      ringtoneService.stopActivePlayback();
+    };
+  }, [user?.id, currentFamily?.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let tempUrl: string | null = null;
+    if (ringtonePref.mode === 'custom') {
+      ringtoneService.getCustomClipUrl(user?.id).then((clip) => {
+        if (cancelled) {
+          if (clip?.url && clip.isObjectUrl) URL.revokeObjectURL(clip.url);
+          return;
+        }
+        tempUrl = clip?.isObjectUrl ? clip.url : null;
+        setCustomPreviewClip(clip);
+      });
+    } else {
+      setCustomPreviewClip(null);
+    }
+    return () => {
+      cancelled = true;
+      if (tempUrl) URL.revokeObjectURL(tempUrl);
+    };
+  }, [ringtonePref.mode, ringtonePref.updatedAt, user?.id]);
+
+  const handleSelectRingtonePreset = async (presetId: RingtonePresetId) => {
+    setRingtoneError(null);
+    ringtoneService.stopActivePlayback();
+    setIsPreviewingRingtone(false);
+    const updated = await ringtoneService.setPresetRingtone(user?.id, presetId, currentFamily?.id);
+    setRingtonePref(updated);
+  };
+
+  const handleTogglePreviewRingtone = async () => {
+    setRingtoneError(null);
+    if (isPreviewingRingtone) {
+      ringtoneService.stopActivePlayback();
+      setIsPreviewingRingtone(false);
+      return;
+    }
+    setIsPreviewingRingtone(true);
+    await ringtoneService.startIncomingRingtone(user?.id, {
+      loop: false,
+      onAutoplayBlocked: () => setRingtoneError('Tap play again to hear clip.'),
+    });
+    setTimeout(() => {
+      setIsPreviewingRingtone(false);
+    }, 3000);
+  };
+
+  const handleCustomRingtoneUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRingtoneError(null);
+    setRingtoneSaving(true);
+    setRingtoneUploadPct(0);
+    ringtoneService.stopActivePlayback();
+    setIsPreviewingRingtone(false);
+    try {
+      const updated = await ringtoneService.saveCustomRingtone(
+        user?.id,
+        file,
+        currentFamily?.id,
+        setRingtoneUploadPct
+      );
+      setRingtonePref(updated);
+    } catch (err: any) {
+      setRingtoneError(err?.message || 'Could not save ringtone clip.');
+    } finally {
+      setRingtoneSaving(false);
+      setRingtoneUploadPct(0);
+    }
+  };
+
+  const handleClearCustomRingtone = async () => {
+    setRingtoneError(null);
+    ringtoneService.stopActivePlayback();
+    setIsPreviewingRingtone(false);
+    const updated = await ringtoneService.clearCustomRingtone(user?.id, currentFamily?.id);
+    setRingtonePref(updated);
   };
 
   // App Identity State
@@ -753,6 +872,151 @@ export const SettingsView: React.FC = () => {
                 </p>
               </div>
             )}
+          </div>
+        </Card>
+
+        {/* ================= Incoming Call Ringtone ================= */}
+        <Card className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400">
+                <Music className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Incoming Call Ringtone
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Choose a default tone or your own audio/short video clip
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleTogglePreviewRingtone}
+              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              {isPreviewingRingtone ? (
+                <>
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>Preview</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            {DEFAULT_RINGTONE_PRESETS.map((preset) => {
+              const selected =
+                ringtonePref.mode === 'preset' && ringtonePref.presetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleSelectRingtonePreset(preset.id)}
+                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                    selected
+                      ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200 ring-2 ring-emerald-500/20'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-xs font-bold truncate">{preset.name}</span>
+                    {selected && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+                    {preset.description}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Custom Audio / Short Video Clip Picker */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/60 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                  Custom Audio or Video Clip
+                </p>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {ringtonePref.mode === 'custom' && ringtonePref.customFileName
+                    ? `Active: ${ringtonePref.customFileName}`
+                    : 'Supports local audio (MP3/M4A/WAV) or short video (MP4/WebM, max 15 MB)'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <input
+                  ref={ringtoneInputRef}
+                  type="file"
+                  accept="audio/*,video/*,.mp3,.m4a,.wav,.ogg,.mp4,.webm,.mov"
+                  onChange={handleCustomRingtoneUpload}
+                  className="hidden"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => ringtoneInputRef.current?.click()}
+                  loading={ringtoneSaving}
+                  icon={<Upload className="w-3.5 h-3.5 text-emerald-600" />}
+                  className="text-xs"
+                >
+                  Choose Clip
+                </Button>
+                {ringtonePref.mode === 'custom' && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={handleClearCustomRingtone}
+                    icon={<Trash2 className="w-3.5 h-3.5 text-rose-500" />}
+                    className="text-xs text-rose-600 border-rose-200 dark:border-rose-900/40"
+                  >
+                    Reset
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {ringtoneSaving && ringtoneUploadPct > 0 && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] font-semibold text-emerald-600">
+                  <span>Uploading caller tune...</span>
+                  <span>{ringtoneUploadPct}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 transition-all duration-150"
+                    style={{ width: `${ringtoneUploadPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {ringtonePref.mode === 'custom' && customPreviewClip?.mediaType === 'video' && (
+              <video
+                src={customPreviewClip.url}
+                controls
+                playsInline
+                className="w-full max-h-36 rounded-lg bg-black object-contain"
+              />
+            )}
+
+            {ringtoneError && (
+              <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                {ringtoneError}
+              </p>
+            )}
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Your chosen tone or clip plays for incoming calls AND plays as your Caller Tune for family members calling you until the call is answered.
+            </p>
           </div>
         </Card>
 

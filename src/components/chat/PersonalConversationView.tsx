@@ -1,9 +1,14 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useFamily } from '../../context/FamilyContext';
 import { useToast } from '../../context/ToastContext';
 import { useCall } from '../../context/CallContext';
 import { useBackButtonClose, useClickOutside } from '../../hooks/useOverlayDismiss';
 import { useWhatsAppVoiceRecorder } from '../../hooks/useWhatsAppVoiceRecorder';
+import {
+  StagedAttachmentItem,
+  useStagedAttachments,
+} from '../../hooks/useStagedAttachments';
 import { personalChatService } from '../../services/personalChatService';
 import { PersonalChat, PersonalMessage, Attachment, CallParticipantInfo } from '../../types';
 import { Avatar } from '../ui/Avatar';
@@ -16,8 +21,12 @@ import { AIChatMagicPopover } from './AIChatMagicPopover';
 import { CameraShareModal } from './CameraShareModal';
 import { WhatsAppRecordingBar } from './WhatsAppRecordingBar';
 import { WhatsAppVoicePlayer } from './WhatsAppVoicePlayer';
+import { MessageReadAloudButton } from './MessageReadAloudButton';
 import { WhatsAppImageEditorModal } from './WhatsAppImageEditorModal';
+import { StagedAttachmentsTray } from './StagedAttachmentsTray';
+import { SwitchAccountModal } from '../auth/SwitchAccountModal';
 import { ForwardMessageModal, ForwardPayload } from './ForwardMessageModal';
+import { ttsService } from '../../services/ttsService';
 import {
   ContactProfileInfoModal,
   ContactProfileTarget,
@@ -38,8 +47,6 @@ import {
   X,
   Check,
   CheckCheck,
-  Image as ImageIcon,
-  FileText,
   Users,
   Edit2,
   Copy,
@@ -53,6 +60,9 @@ import {
   ChevronDown,
   Download,
   Forward,
+  Settings,
+  UserCheck,
+  FileText,
 } from 'lucide-react';
 
 interface PersonalConversationViewProps {
@@ -71,6 +81,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   hideBackOnDesktop = false,
 }) => {
   const { user, authReady } = useAuth();
+  const { setCurrentRoute } = useFamily();
   const myUid = auth.currentUser?.uid || user?.id || '';
   const { showError, showSuccess } = useToast();
   const { startCall } = useCall();
@@ -83,6 +94,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   const [isOtherTyping, setIsOtherTyping] = useState(false);
   const [isOtherOnline, setIsOtherOnline] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [showSwitchAccountModal, setShowSwitchAccountModal] = useState(false);
   const [showProfileInfoModal, setShowProfileInfoModal] = useState(false);
   const [contactAliases, setContactAliases] = useState<Record<string, string>>(() =>
     myUid ? personalChatService.getContactAliases(myUid) : {}
@@ -108,17 +120,42 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   );
 
   const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null);
-  const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadPercent, setUploadPercent] = useState(0);
   const [showTray, setShowTray] = useState(false);
   const [showAIMagic, setShowAIMagic] = useState(false);
   const [showDirectCamera, setShowDirectCamera] = useState(false);
-  const [pendingEditorImage, setPendingEditorImage] = useState<File | null>(null);
+  const [editingStagedItem, setEditingStagedItem] = useState<StagedAttachmentItem | null>(null);
   const [forwardingPayload, setForwardingPayload] = useState<ForwardPayload | null>(null);
+
+  const {
+    stagedItems,
+    addFiles,
+    replaceStagedFile,
+    retryStagedItem,
+    removeStagedItem,
+    clearStagedItems,
+    resolveReadyAttachments,
+  } = useStagedAttachments({
+    maxFileSizeBytes: 25 * 1024 * 1024,
+    uploadFile: (file, onProgress) =>
+      personalChatService.uploadPersonalFile({
+        familyId: chat.familyId,
+        chatId: chat.id,
+        file,
+        onProgress,
+      }),
+    onValidationError: (msg) => showError(msg),
+  });
   const [translatedByMsgId, setTranslatedByMsgId] = useState<Record<string, string>>({});
   const [translatingMsgId, setTranslatingMsgId] = useState<string | null>(null);
-  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(
+    () => (ttsService.getState().status !== 'idle' ? ttsService.getState().activeId : null)
+  );
+
+  useEffect(() => {
+    return ttsService.subscribe((st) => {
+      setSpeakingMsgId(st.status !== 'idle' ? st.activeId : null);
+    });
+  }, []);
 
   // Voice-to-Text speech dictation state
   const [isListeningSpeech, setIsListeningSpeech] = useState(false);
@@ -278,7 +315,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     setActiveActionMsgId(null);
     setConfirmDeleteMsgId(null);
     setMoreMenuOpen(false);
-    setPendingAttachments([]);
+    clearStagedItems();
     setIsOtherOnline(false);
     setIsOtherTyping(false);
     setDeletedForMeIds([]);
@@ -408,20 +445,21 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   };
 
   const handleSend = async () => {
-    if ((!text.trim() && pendingAttachments.length === 0) || !user || isSending) return;
+    if ((!text.trim() && stagedItems.length === 0) || !user || isSending) return;
 
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     personalChatService.setPersonalTyping(chat.id, user, false);
 
     const textToSend = text.trim();
-    const attachmentsToSend = pendingAttachments.length > 0 ? [...pendingAttachments] : undefined;
-    const msgType = attachmentsToSend?.length
-      ? (attachmentsToSend[0].fileType === 'image' ? 'image' : attachmentsToSend[0].fileType === 'audio' ? 'voice' : 'file')
+    const stagedSnapshot = [...stagedItems];
+    const msgType = stagedSnapshot.length
+      ? stagedSnapshot[0].fileType === 'image'
+        ? 'image'
+        : stagedSnapshot[0].fileType === 'audio'
+        ? 'voice'
+        : 'file'
       : 'text';
 
-    setText('');
-    setPendingAttachments([]);
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
     setIsSending(true);
 
     const recipientTarget = isGroup
@@ -429,6 +467,15 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
       : { id: otherId, name: headerTitle };
 
     const tempId = `temp-${Date.now()}`;
+    const optimisticAttachments: Attachment[] = stagedSnapshot.map((it) => ({
+      id: it.localId,
+      fileName: it.fileName,
+      fileType: it.fileType,
+      fileSize: it.fileSize,
+      url: it.uploaded?.url || it.previewObjectUrl || '',
+      previewUrl: it.uploaded?.previewUrl || it.previewObjectUrl || '',
+    }));
+
     const optimisticMsg: PersonalMessage = {
       id: tempId,
       chatId: chat.id,
@@ -439,7 +486,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
       recipientId: recipientTarget.id,
       text: textToSend,
       type: msgType,
-      attachments: attachmentsToSend || [],
+      attachments: optimisticAttachments,
       createdAt: new Date().toISOString(),
       readBy: [myUid],
       status: 'sent',
@@ -451,6 +498,13 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     }, 40);
 
     try {
+      const attachmentsToSend =
+        stagedSnapshot.length > 0 ? await resolveReadyAttachments() : undefined;
+
+      setText('');
+      clearStagedItems();
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+
       await personalChatService.sendPersonalMessage({
         chatId: chat.id,
         familyId: chat.familyId,
@@ -463,7 +517,6 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
     } catch (err: any) {
       console.error('Personal message delivery error:', err);
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
-      setText(textToSend);
       showError(err?.message || 'Could not send message. Please try again.');
     } finally {
       setIsSending(false);
@@ -578,26 +631,15 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   };
 
   const handleSpeakMessage = (msgId: string, msgText: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !msgText.trim()) {
+    if (!ttsService.isSupported() || !msgText.trim()) {
       showError('Voice read-aloud is not supported on this browser.');
       return;
     }
     if (speakingMsgId === msgId) {
-      window.speechSynthesis.cancel();
-      setSpeakingMsgId(null);
+      ttsService.stop();
       return;
     }
-    try {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(msgText);
-      utterance.rate = 0.98;
-      utterance.onend = () => setSpeakingMsgId(null);
-      utterance.onerror = () => setSpeakingMsgId(null);
-      setSpeakingMsgId(msgId);
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      setSpeakingMsgId(null);
-    }
+    ttsService.speak(msgId, msgText);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -695,61 +737,44 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
   };
 
 
-  // File / Photo selection
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !user) return;
-
-    if (file.size > 20 * 1024 * 1024) {
-      showError('File size exceeds 20MB limit.');
-      return;
-    }
-
-    if (file.type.startsWith('image/')) {
-      setPendingEditorImage(file);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
-    }
-
-    setIsUploading(true);
-    setUploadPercent(0);
-
-    try {
-      const att = await personalChatService.uploadPersonalFile({
-        familyId: chat.familyId,
-        chatId: chat.id,
-        file,
-        onProgress: (pct) => setUploadPercent(pct),
-      });
-
-      setPendingAttachments((prev) => [...prev, att]);
-    } catch (err: any) {
-      showError(err?.message || 'Could not upload file.');
-    } finally {
-      setIsUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
+  // Instant Multi-File / Photo Selection & Background Upload
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!files.length || !user) return;
+    addFiles(files);
   };
 
   const handlePasteMedia = (e: React.ClipboardEvent) => {
+    const pastedFiles: File[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (f: File | null) => {
+      if (!f) return;
+      const key = `${f.name}_${f.size}_${f.type}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        pastedFiles.push(f);
+      }
+    };
+
     const items = e.clipboardData?.items;
     if (items) {
       for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            setPendingEditorImage(file);
-            return;
-          }
+        if (items[i].kind === 'file') {
+          pushUnique(items[i].getAsFile());
         }
       }
     }
     const files = e.clipboardData?.files;
-    if (files && files.length > 0 && files[0].type.startsWith('image/')) {
+    if (files) {
+      for (let i = 0; i < files.length; i++) {
+        pushUnique(files[i]);
+      }
+    }
+
+    if (pastedFiles.length > 0) {
       e.preventDefault();
-      setPendingEditorImage(files[0]);
+      addFiles(pastedFiles);
     }
   };
 
@@ -948,58 +973,114 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
           </button>
 
           {moreMenuOpen && (
-            <div className="absolute top-12 right-0 w-52 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl py-1.5 z-40 animate-in fade-in zoom-in-95 duration-150">
+            <div className="absolute top-12 right-0 w-56 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl py-2 z-40 animate-in fade-in zoom-in-95 duration-150">
               <button
+                type="button"
                 onClick={() => {
                   setMoreMenuOpen(false);
                   setShowProfileInfoModal(true);
                 }}
-                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+                className="w-full flex items-center gap-3 px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
               >
-                <Info className="w-4 h-4 text-emerald-500" />
-                <span>{isGroup ? 'Group Info' : 'Contact Info & Edit Name'}</span>
+                <Info className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>{isGroup ? 'Group info & members' : 'Contact info & edit name'}</span>
               </button>
 
               {isGroup && onRenameGroup && (
                 <button
+                  type="button"
                   onClick={() => {
                     setMoreMenuOpen(false);
                     setRenameText(chat.groupName || '');
                     setShowRenameModal(true);
                   }}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+                  className="w-full flex items-center gap-3 px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
                 >
                   <Edit2 className="w-4 h-4 text-indigo-500" />
-                  <span>Rename Group</span>
+                  <span>Rename group</span>
                 </button>
               )}
 
               <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  handleStartCall('audio');
+                }}
+                className="w-full flex items-center gap-3 px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+              >
+                <Phone className="w-4 h-4 text-emerald-600" />
+                <span>{isGroup ? 'Voice group call' : 'Voice call'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  handleStartCall('video');
+                }}
+                className="w-full flex items-center gap-3 px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+              >
+                <Video className="w-4 h-4 text-indigo-600" />
+                <span>{isGroup ? 'Video group call' : 'Video call'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   setMoreMenuOpen(false);
                   setShowClearConfirm(true);
                 }}
-                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+                className="w-full flex items-center gap-3 px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
               >
                 <Trash2 className="w-4 h-4 text-amber-500" />
-                <span>Clear Chat</span>
+                <span>Clear chat</span>
               </button>
 
               {onDeleteChat && (
-                <>
-                  <div className="h-px bg-slate-100 dark:bg-slate-700 my-1" />
-                  <button
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      setShowRemoveChatConfirm(true);
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors text-left cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4 text-rose-500" />
-                    <span>{isGroup ? 'Remove Group' : 'Remove Chat'}</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setShowRemoveChatConfirm(true);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2.5 text-[13px] font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors text-left cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4 text-rose-500" />
+                  <span>{isGroup ? 'Exit & remove group' : 'Remove chat'}</span>
+                </button>
               )}
+
+              <div className="h-px bg-slate-100 dark:bg-slate-700 my-1" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setCurrentRoute('settings');
+                }}
+                className="w-full flex items-center justify-between px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-3">
+                  <Settings className="w-4 h-4 text-slate-500" />
+                  <span>Settings</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setShowSwitchAccountModal(true);
+                }}
+                className="w-full flex items-center justify-between px-4 py-2.5 text-[13px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700/60 transition-colors text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-3">
+                  <UserCheck className="w-4 h-4 text-emerald-600" />
+                  <span>Switch account</span>
+                </span>
+                <span className="w-2 h-2 rounded-full bg-slate-900 dark:bg-emerald-400" />
+              </button>
             </div>
           )}
         </div>
@@ -1417,6 +1498,19 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
                     </div>
                   )}
                 </div>
+
+                {!isEditing &&
+                  Boolean(msg.text?.trim()) &&
+                  !(
+                    Boolean(msg.attachments?.some((a) => a.fileType === 'audio')) &&
+                    /^🎙️\s*Voice Message\s*\(\d+s\)$/i.test(msg.text.trim())
+                  ) && (
+                    <MessageReadAloudButton
+                      messageId={msg.id}
+                      text={msg.text}
+                      alignRight={isMe}
+                    />
+                  )}
               </div>
             );
           })
@@ -1462,46 +1556,12 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
             />
           )}
 
-          {isUploading && (
-            <div className="mb-2 p-2 bg-indigo-50 dark:bg-indigo-950/60 rounded-xl border border-indigo-200/60 dark:border-indigo-800/60 text-xs text-indigo-700 dark:text-indigo-300">
-              <div className="flex justify-between items-center mb-1 text-[11px] font-bold">
-                <span>Uploading attachment...</span>
-                <span>{uploadPercent}%</span>
-              </div>
-              <div className="h-1.5 w-full bg-indigo-200 dark:bg-indigo-900 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-indigo-600 transition-all duration-100"
-                  style={{ width: `${uploadPercent}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {pendingAttachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 mb-2 p-2 bg-white dark:bg-slate-800/60 rounded-xl border border-slate-200/80 dark:border-slate-700/80">
-              {pendingAttachments.map((att) => (
-                <div
-                  key={att.id}
-                  className="flex items-center gap-1.5 px-2 py-1 bg-slate-50 dark:bg-slate-800 rounded-lg border text-xs shadow-2xs"
-                >
-                  {att.fileType === 'image' ? (
-                    <ImageIcon className="w-3.5 h-3.5 text-indigo-500" />
-                  ) : att.fileType === 'video' ? (
-                    <Video className="w-3.5 h-3.5 text-violet-500" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 text-amber-500" />
-                  )}
-                  <span className="max-w-[120px] truncate">{att.fileName}</span>
-                  <button
-                    onClick={() => setPendingAttachments((p) => p.filter((x) => x.id !== att.id))}
-                    className="text-slate-400 hover:text-rose-500 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+          <StagedAttachmentsTray
+            items={stagedItems}
+            onRemove={removeStagedItem}
+            onRetry={retryStagedItem}
+            onEditImage={(item) => setEditingStagedItem(item)}
+          />
 
           {isRecording && (
             <WhatsAppRecordingBar
@@ -1530,7 +1590,8 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*,video/*,.pdf,.doc,.docx"
+              multiple
+              accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip"
               onChange={handleFileSelect}
               className="hidden"
             />
@@ -1596,8 +1657,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={isUploading}
-                    className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                    className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors cursor-pointer shrink-0"
                     title="Attach photo, video or document"
                     aria-label="Attach file"
                   >
@@ -1607,8 +1667,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
                   <button
                     type="button"
                     onClick={() => setShowDirectCamera(true)}
-                    disabled={isUploading}
-                    className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors disabled:opacity-40 cursor-pointer shrink-0"
+                    className="p-1.5 sm:p-2 text-slate-500 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors cursor-pointer shrink-0"
                     title="Camera: Snap photo or record video"
                     aria-label="Open camera"
                   >
@@ -1619,14 +1678,13 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
             </div>
 
             {/* Outside Right Circular Green Mic (hold/slide/tap) / Send Button */}
-            {text.trim().length === 0 && pendingAttachments.length === 0 ? (
+            {text.trim().length === 0 && stagedItems.length === 0 ? (
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onPointerDown={handleMicPointerDown}
-                disabled={isUploading}
                 style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
-                className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40 select-none"
+                className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer select-none"
                 title="Hold to record, slide up to lock, slide left to cancel"
                 aria-label="Record voice note"
               >
@@ -1636,7 +1694,7 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
               <button
                 type="button"
                 onClick={handleSend}
-                disabled={isUploading || isSending}
+                disabled={isSending}
                 className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 title="Send message"
                 aria-label="Send message"
@@ -1677,17 +1735,27 @@ export const PersonalConversationView: React.FC<PersonalConversationViewProps> =
         onCaptureDirect={handleDirectCameraSend}
       />
 
-      {/* WhatsApp-Style Image Editor before sending picked or pasted images */}
+      {/* Optional WhatsApp-Style Image Editor for any staged image */}
       <WhatsAppImageEditorModal
-        isOpen={Boolean(pendingEditorImage)}
-        file={pendingEditorImage}
+        isOpen={Boolean(editingStagedItem)}
+        file={editingStagedItem?.file || null}
         initialCaption={text}
         targetLabel={headerTitle}
-        onClose={() => setPendingEditorImage(null)}
-        onSend={async (editedFile, caption) => {
-          await handleDirectCameraSend(editedFile, caption);
-          setText('');
+        onClose={() => setEditingStagedItem(null)}
+        onSend={async (editedFile, captionText) => {
+          if (editingStagedItem) {
+            replaceStagedFile(editingStagedItem.localId, editedFile);
+          }
+          if (captionText && captionText !== text) {
+            setText(captionText);
+          }
+          setEditingStagedItem(null);
         }}
+      />
+
+      <SwitchAccountModal
+        isOpen={showSwitchAccountModal}
+        onClose={() => setShowSwitchAccountModal(false)}
       />
 
       {/* Forward Message Modal */}

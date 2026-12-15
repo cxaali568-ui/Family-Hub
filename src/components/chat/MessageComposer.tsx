@@ -3,15 +3,12 @@ import {
   Send,
   Paperclip,
   X,
-  Image as ImageIcon,
-  FileText,
   Smile,
   Keyboard,
   Loader2,
   Mic,
   Camera,
   Sparkles,
-  Video,
 } from 'lucide-react';
 import { Message, Attachment, User } from '../../types';
 import { chatService } from '../../services/chatService';
@@ -20,8 +17,13 @@ import { AIChatMagicPopover } from './AIChatMagicPopover';
 import { CameraShareModal } from './CameraShareModal';
 import { WhatsAppRecordingBar } from './WhatsAppRecordingBar';
 import { WhatsAppImageEditorModal } from './WhatsAppImageEditorModal';
+import { StagedAttachmentsTray } from './StagedAttachmentsTray';
 import { useBackButtonClose, useClickOutside } from '../../hooks/useOverlayDismiss';
 import { useWhatsAppVoiceRecorder } from '../../hooks/useWhatsAppVoiceRecorder';
+import {
+  StagedAttachmentItem,
+  useStagedAttachments,
+} from '../../hooks/useStagedAttachments';
 
 interface MessageComposerProps {
   chatRoomId: string;
@@ -46,7 +48,6 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
 }) => {
   const [isSending, setIsSending] = useState(false);
   const [text, setText] = useState('');
-  const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState<number>(0);
   const [uploadError, setUploadError] = useState('');
@@ -54,7 +55,27 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
   const [showTray, setShowTray] = useState(false);
   const [showAIMagic, setShowAIMagic] = useState(false);
   const [showDirectCamera, setShowDirectCamera] = useState(false);
-  const [pendingEditorImage, setPendingEditorImage] = useState<File | null>(null);
+  const [editingStagedItem, setEditingStagedItem] = useState<StagedAttachmentItem | null>(null);
+
+  const {
+    stagedItems,
+    addFiles,
+    replaceStagedFile,
+    retryStagedItem,
+    removeStagedItem,
+    clearStagedItems,
+    resolveReadyAttachments,
+  } = useStagedAttachments({
+    maxFileSizeBytes: 25 * 1024 * 1024,
+    uploadFile: (file, onProgress) =>
+      chatService.uploadAttachment({
+        familyId,
+        chatRoomId,
+        file,
+        onProgress,
+      }),
+    onValidationError: (msg) => setUploadError(msg),
+  });
 
   // Voice-to-Text speech dictation state
   const [isListeningSpeech, setIsListeningSpeech] = useState(false);
@@ -170,7 +191,7 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
   };
 
   const handleSend = async () => {
-    if ((!text.trim() && pendingAttachments.length === 0) || isUploading || isSending) return;
+    if ((!text.trim() && stagedItems.length === 0) || isSending) return;
 
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     chatService.setTyping(chatRoomId, currentUser, false);
@@ -183,20 +204,22 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
         }
       : undefined;
 
-    const attachmentsToSend = pendingAttachments.length > 0 ? [...pendingAttachments] : undefined;
     const textToSend = text.trim();
 
     setIsSending(true);
-    setText('');
-    setPendingAttachments([]);
-    onCancelReply();
-    setShowAIMagic(false);
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-    }
-
+    setUploadError('');
     try {
+      const attachmentsToSend =
+        stagedItems.length > 0 ? await resolveReadyAttachments() : undefined;
+
       await onSendMessage(textToSend, replyData, attachmentsToSend);
+      setText('');
+      clearStagedItems();
+      onCancelReply();
+      setShowAIMagic(false);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = 'auto';
+      }
     } catch (err: any) {
       setUploadError(err?.message || 'Failed to send message. Please retry.');
     } finally {
@@ -235,63 +258,48 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
     }
   };
 
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-
-    const file = files[0];
-    if (file.size > 25 * 1024 * 1024) {
-      setUploadError('File exceeds 25MB limit.');
-      return;
-    }
-
-    if (file.type.startsWith('image/')) {
-      setPendingEditorImage(file);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
-    }
-
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (files.length === 0) return;
     setUploadError('');
-    setIsUploading(true);
-    setUploadPercent(0);
-
-    try {
-      const att = await chatService.uploadAttachment({
-        familyId,
-        chatRoomId,
-        file,
-        onProgress: (percent) => setUploadPercent(percent),
-      });
-
-      setPendingAttachments((prev) => [...prev, att]);
-    } catch (err: any) {
-      setUploadError('Failed to upload file. Please try again.');
-    } finally {
-      setIsUploading(false);
-      setUploadPercent(0);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
+    addFiles(files);
   };
 
   const handlePasteMedia = (e: React.ClipboardEvent) => {
+    const pastedFiles: File[] = [];
+    const seenKeys = new Set<string>();
+
+    const pushUnique = (f: File | null) => {
+      if (!f) return;
+      const key = `${f.name}_${f.size}_${f.type}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        pastedFiles.push(f);
+      }
+    };
+
     const items = e.clipboardData?.items;
     if (items) {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            setPendingEditorImage(file);
-            return;
-          }
+        if (item.kind === 'file') {
+          pushUnique(item.getAsFile());
         }
       }
     }
+
     const files = e.clipboardData?.files;
-    if (files && files.length > 0 && files[0].type.startsWith('image/')) {
+    if (files) {
+      for (let i = 0; i < files.length; i++) {
+        pushUnique(files[i]);
+      }
+    }
+
+    if (pastedFiles.length > 0) {
       e.preventDefault();
-      setPendingEditorImage(files[0]);
+      setUploadError('');
+      addFiles(pastedFiles);
     }
   };
 
@@ -310,10 +318,6 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
       : undefined;
     await onSendMessage(captionText, replyData, [att]);
     onCancelReply();
-  };
-
-  const removePendingAttachment = (id: string) => {
-    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
   };
 
   const handleInsertEmoji = (emoji: string) => {
@@ -436,34 +440,13 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
           </div>
         )}
 
-        {/* Pending Attachments List */}
-        {pendingAttachments.length > 0 && (
-          <div className="flex flex-wrap gap-2 mb-2 p-2 bg-white dark:bg-slate-800/70 rounded-xl border border-slate-200/80 dark:border-slate-700/80">
-            {pendingAttachments.map((att) => (
-              <div
-                key={att.id}
-                className="flex items-center gap-2 px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 text-xs shadow-2xs"
-              >
-                {att.fileType === 'image' ? (
-                  <ImageIcon className="w-4 h-4 text-indigo-500" />
-                ) : att.fileType === 'video' ? (
-                  <Video className="w-4 h-4 text-violet-500" />
-                ) : att.fileType === 'audio' ? (
-                  <Mic className="w-4 h-4 text-emerald-500" />
-                ) : (
-                  <FileText className="w-4 h-4 text-amber-500" />
-                )}
-                <span className="max-w-[140px] truncate font-medium">{att.fileName}</span>
-                <button
-                  onClick={() => removePendingAttachment(att.id)}
-                  className="text-slate-400 hover:text-rose-500 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
+        {/* Staged Attachments Preview Tray (Instant Paste + Background Upload) */}
+        <StagedAttachmentsTray
+          items={stagedItems}
+          onRemove={removeStagedItem}
+          onRetry={retryStagedItem}
+          onEditImage={(item) => setEditingStagedItem(item)}
+        />
 
         {/* Active Voice Recording Bar (WhatsApp Style) */}
         {isRecording && (
@@ -490,11 +473,12 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
           }
           aria-hidden={isRecording}
         >
-          {/* Hidden File Input */}
+          {/* Hidden Multi-File Input */}
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx"
+            multiple
+            accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip"
             onChange={handleFileSelect}
             className="hidden"
           />
@@ -585,7 +569,7 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
           </div>
 
           {/* Outside Right Circular Green Action Button: Mic (hold/slide/tap) or Send */}
-          {text.trim().length === 0 && pendingAttachments.length === 0 ? (
+          {text.trim().length === 0 && stagedItems.length === 0 ? (
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -602,7 +586,7 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
             <button
               type="button"
               onClick={handleSend}
-              disabled={isUploading || isSending}
+              disabled={isSending}
               className="w-11 h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white flex items-center justify-center shrink-0 shadow-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title="Send message"
               aria-label="Send message"
@@ -636,17 +620,21 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
         onCaptureDirect={handleDirectCameraSend}
       />
 
-      {/* WhatsApp Image Editor for Picked / Pasted Photos */}
+      {/* Optional WhatsApp Image Editor for any staged image */}
       <WhatsAppImageEditorModal
-        isOpen={Boolean(pendingEditorImage)}
-        file={pendingEditorImage}
+        isOpen={Boolean(editingStagedItem)}
+        file={editingStagedItem?.file || null}
         initialCaption={text}
         targetLabel={familyName}
-        onClose={() => setPendingEditorImage(null)}
+        onClose={() => setEditingStagedItem(null)}
         onSend={async (editedFile, captionText) => {
-          await handleDirectCameraSend(editedFile, captionText);
-          if (captionText === text) setText('');
-          setPendingEditorImage(null);
+          if (editingStagedItem) {
+            replaceStagedFile(editingStagedItem.localId, editedFile);
+          }
+          if (captionText && captionText !== text) {
+            setText(captionText);
+          }
+          setEditingStagedItem(null);
         }}
       />
     </div>

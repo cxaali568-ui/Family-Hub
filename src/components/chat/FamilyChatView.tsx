@@ -7,6 +7,7 @@ import { useCall } from '../../context/CallContext';
 import { useBackButtonClose } from '../../hooks/useOverlayDismiss';
 import { chatService } from '../../services/chatService';
 import { personalChatService } from '../../services/personalChatService';
+import { statusService } from '../../services/statusService';
 import { auth } from '../../lib/firebase';
 import {
   Message,
@@ -15,6 +16,8 @@ import {
   ChatItemPreference,
   User,
   CallParticipantInfo,
+  FamilyStatus,
+  FamilyStatusKind,
 } from '../../types';
 import { MessageBubble } from './MessageBubble';
 import { MessageComposer } from './MessageComposer';
@@ -25,6 +28,19 @@ import { NewChatModal } from './NewChatModal';
 import { NewGroupModal } from './NewGroupModal';
 import { CameraShareModal } from './CameraShareModal';
 import { ForwardMessageModal, ForwardPayload } from './ForwardMessageModal';
+import {
+  AddStatusPickerSheet,
+  FamilyUpdatesTabView,
+  StatusComposerModal,
+  StatusComposerMode,
+  StatusViewerModal,
+} from './FamilyStatusComponents';
+import {
+  WhatsAppCallsTabView,
+  WhatsAppToolsTabView,
+} from './WhatsAppSidebarTabs';
+import { CallRingtoneModal } from './CallRingtoneModal';
+import { SwitchAccountModal } from '../auth/SwitchAccountModal';
 import {
   ContactProfileInfoModal,
   ContactProfileTarget,
@@ -69,11 +85,13 @@ import {
   Mail,
   Loader2,
   Camera,
-  Film,
-  ExternalLink,
-  BookOpen,
   Video,
   Info,
+  Store,
+  AlertTriangle,
+  Calendar,
+  Settings,
+  UserCheck,
 } from 'lucide-react';
 
 type FilterTab = 'all' | 'unread' | 'favourites' | 'groups';
@@ -185,6 +203,19 @@ export const FamilyChatView: React.FC = () => {
   const [showCameraModal, setShowCameraModal] = useState(false);
   const [forwardingPayload, setForwardingPayload] = useState<ForwardPayload | null>(null);
 
+  const [sidebarTab, setSidebarTab] = useState<'chats' | 'calls' | 'updates' | 'tools'>('chats');
+  const [showRingtoneModal, setShowRingtoneModal] = useState(false);
+
+  // WhatsApp-style Family Status state
+  const [familyStatuses, setFamilyStatuses] = useState<FamilyStatus[]>([]);
+  const [showAddStatusSheet, setShowAddStatusSheet] = useState(false);
+  const [showStatusComposer, setShowStatusComposer] = useState(false);
+  const [statusComposerMode, setStatusComposerMode] = useState<StatusComposerMode>('text');
+  const [statusComposerPreloadedFile, setStatusComposerPreloadedFile] = useState<File | null>(null);
+  const [activeStatusAuthorId, setActiveStatusAuthorId] = useState<string | null>(null);
+  const [showSwitchAccountModal, setShowSwitchAccountModal] = useState(false);
+  const [cameraTargetMode, setCameraTargetMode] = useState<'share' | 'status'>('share');
+
   // Directory search from main WhatsApp search input (phone / email / name)
   const [directoryMatches, setDirectoryMatches] = useState<User[]>([]);
   const [searchingDirectory, setSearchingDirectory] = useState(false);
@@ -236,6 +267,20 @@ export const FamilyChatView: React.FC = () => {
     Boolean(inspectedContact),
     () => setInspectedContact(null),
     'family-contact-info'
+  );
+  useBackButtonClose(showAddStatusSheet, () => setShowAddStatusSheet(false), 'add-status-sheet');
+  useBackButtonClose(showStatusComposer, () => setShowStatusComposer(false), 'status-composer');
+  useBackButtonClose(showSwitchAccountModal, () => setShowSwitchAccountModal(false), 'switch-account-modal');
+  useBackButtonClose(showRingtoneModal, () => setShowRingtoneModal(false), 'call-ringtone-modal');
+  useBackButtonClose(
+    Boolean(activeStatusAuthorId),
+    () => setActiveStatusAuthorId(null),
+    'status-viewer'
+  );
+  useBackButtonClose(
+    sidebarTab !== 'chats' && !(isMobileViewport && mobileShowThread),
+    () => setSidebarTab('chats'),
+    'sidebar-secondary-tab'
   );
 
   // Coordinate horizontal swipe-back on mobile when a chat thread is open
@@ -508,6 +553,100 @@ export const FamilyChatView: React.FC = () => {
       setImportantMessageIds(chatService.getUserImportantList(user.id));
     }
   }, [user?.id]);
+
+  // Subscribe to Family Status updates (24-hour active statuses)
+  useEffect(() => {
+    if (!authReady || !family?.id || !myUid) {
+      setFamilyStatuses([]);
+      return;
+    }
+    return statusService.subscribeFamilyStatuses(
+      family.id,
+      myUid,
+      (list) => setFamilyStatuses(list),
+      () => {}
+    );
+  }, [authReady, family?.id, myUid]);
+
+  const { myGroup: myStatusGroup, otherGroups: otherStatusGroups } = useMemo(() => {
+    const resolved = familyStatuses.map((s) =>
+      s.senderId === myUid
+        ? s
+        : {
+            ...s,
+            senderName: personalChatService.resolveContactName(
+              contactAliases,
+              s.senderId,
+              s.senderName
+            ),
+          }
+    );
+    return statusService.groupStatusesByAuthor(resolved, myUid);
+  }, [familyStatuses, myUid, contactAliases]);
+
+  const allViewerStatusGroups = useMemo(() => {
+    const list = [];
+    if (myStatusGroup) list.push(myStatusGroup);
+    list.push(...otherStatusGroups);
+    return list;
+  }, [myStatusGroup, otherStatusGroups]);
+
+  const handlePublishStatus = async (payload: {
+    kind: FamilyStatusKind;
+    text?: string;
+    file?: File;
+    bgColor?: string;
+    onProgress?: (pct: number) => void;
+  }) => {
+    if (!family?.id || !user || !myUid) return;
+    let mediaUrl: string | undefined;
+    if (
+      payload.file &&
+      (payload.kind === 'image' || payload.kind === 'video' || payload.kind === 'audio')
+    ) {
+      mediaUrl = await statusService.uploadStatusMedia({
+        familyId: family.id,
+        userId: myUid,
+        file: payload.file,
+        onProgress: payload.onProgress,
+      });
+    }
+    await statusService.createStatus({
+      familyId: family.id,
+      sender: { ...user, id: myUid },
+      kind: payload.kind,
+      text: payload.text,
+      mediaUrl,
+      bgColor: payload.bgColor,
+    });
+    showSuccess('Status shared with your family');
+  };
+
+  const handleMarkAllChatsRead = async () => {
+    if (!myUid) return;
+    if (chatRoomId && familyChatPrefs.markedUnread) {
+      const next = personalChatService.setFamilyChatPrefs(chatRoomId, myUid, {
+        markedUnread: false,
+      });
+      setFamilyChatPrefs(next);
+    }
+    await Promise.all(
+      personalChats.map(async (c) => {
+        const unread = c.unreadCounts?.[myUid] || 0;
+        const prefs = c.chatPreferences?.[myUid];
+        if (prefs?.markedUnread) {
+          await personalChatService.updateChatPreference(c.id, myUid, { markedUnread: false });
+        }
+        if (unread > 0) {
+          await personalChatService.markChatAsRead(c.id, myUid);
+        }
+      })
+    );
+    if (unreadCount > 0) {
+      await markAllAsRead();
+    }
+    showSuccess('All chats marked as read');
+  };
 
   // Subscribe to Family Group chat room messages & presence
   useEffect(() => {
@@ -1035,9 +1174,17 @@ export const FamilyChatView: React.FC = () => {
             )}
             <div className="min-w-0">
               <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight leading-tight truncate">
-                {showArchivedView ? 'Archived' : 'FamilyHub'}
+                {showArchivedView
+                  ? 'Archived'
+                  : sidebarTab === 'updates'
+                  ? 'Updates'
+                  : sidebarTab === 'calls'
+                  ? 'Calls'
+                  : sidebarTab === 'tools'
+                  ? 'Tools'
+                  : 'FamilyHub'}
               </h1>
-              {!showArchivedView && family?.name && (
+              {!showArchivedView && sidebarTab === 'chats' && family?.name && (
                 <p className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 truncate leading-tight">
                   {family.name}
                 </p>
@@ -1058,7 +1205,10 @@ export const FamilyChatView: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setShowCameraModal(true)}
+              onClick={() => {
+                setCameraTargetMode('share');
+                setShowCameraModal(true);
+              }}
               className="w-9 h-9 rounded-full bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white flex items-center justify-center shadow-sm transition-all active:scale-95 cursor-pointer"
               title="Camera: Capture photo, record video or share file"
               aria-label="Open camera"
@@ -1096,12 +1246,24 @@ export const FamilyChatView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setSidebarMenuOpen(false);
-                    setShowNewChatModal(true);
+                    setCurrentRoute('urgent');
                   }}
                   className="w-full flex items-center gap-3 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
                 >
-                  <Smartphone className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                  <span>Find by phone / contacts</span>
+                  <AlertTriangle className="w-4 h-4 text-rose-500" />
+                  <span>Broadcast urgent</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarMenuOpen(false);
+                    setCurrentRoute('family');
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                >
+                  <Users className="w-4 h-4 text-indigo-500" />
+                  <span>Family members</span>
                 </button>
 
                 <button
@@ -1121,6 +1283,30 @@ export const FamilyChatView: React.FC = () => {
                       {archivedRows.length}
                     </span>
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarMenuOpen(false);
+                    void handleMarkAllChatsRead();
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                >
+                  <CheckCheck className="w-4 h-4 text-sky-500" />
+                  <span>Read all</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarMenuOpen(false);
+                    setCurrentRoute('planner');
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                >
+                  <Calendar className="w-4 h-4 text-slate-500" />
+                  <span>Events & planner</span>
                 </button>
 
                 <button
@@ -1148,91 +1334,144 @@ export const FamilyChatView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setSidebarMenuOpen(false);
-                    setProfileModalOpen(true);
+                    setCurrentRoute('settings');
                   }}
                   className="w-full flex items-center gap-3 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
                 >
-                  <Avatar
-                    src={user?.avatar || user?.profileImage}
-                    name={user?.name || user?.fullName || 'Me'}
-                    size="xs"
-                  />
-                  <span className="truncate">My Profile ({user?.name?.split(' ')[0] || 'Me'})</span>
+                  <Settings className="w-4 h-4 text-slate-500" />
+                  <span>Settings</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarMenuOpen(false);
+                    setShowSwitchAccountModal(true);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                >
+                  <UserCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>Switch account</span>
                 </button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Search Input Pill */}
-        <div className="px-3.5 sm:px-4 py-2 shrink-0">
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={chatSearchQuery}
-              onChange={(e) => setChatSearchQuery(e.target.value)}
-              placeholder="Search or start a new chat"
-              className="w-full bg-slate-100 dark:bg-slate-800/90 text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-500 pl-10 pr-8 py-2.5 rounded-full focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-            />
-            {chatSearchQuery && (
-              <button
-                type="button"
-                onClick={() => setChatSearchQuery('')}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                aria-label="Clear search"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
+        {sidebarTab === 'updates' ? (
+          <FamilyUpdatesTabView
+            currentUser={user}
+            familyName={family?.name}
+            familyAvatar={family?.photo || family?.avatar}
+            memberCount={members.length}
+            myGroup={myStatusGroup}
+            otherGroups={otherStatusGroups}
+            onAddTextStatus={() => {
+              setStatusComposerPreloadedFile(null);
+              setStatusComposerMode('text');
+              setShowStatusComposer(true);
+            }}
+            onOpenAddStatusSheet={() => setShowAddStatusSheet(true)}
+            onOpenGroup={(authorId) => setActiveStatusAuthorId(authorId)}
+            onOpenFamilyChat={() => {
+              setSelectedThread({ type: 'family' });
+              setMobileShowThread(true);
+            }}
+          />
+        ) : sidebarTab === 'calls' ? (
+          <WhatsAppCallsTabView
+            currentUser={user}
+            myUid={myUid}
+            family={family}
+            chatRoomId={chatRoomId}
+            members={members}
+            personalChats={personalChats}
+            contactAliases={contactAliases}
+            onStartCall={startCall}
+            onOpenRingtoneModal={() => setShowRingtoneModal(true)}
+          />
+        ) : sidebarTab === 'tools' ? (
+          <WhatsAppToolsTabView
+            myUid={myUid}
+            activeChatsCount={allUnifiedRows.length}
+            statusCount={familyStatuses.length}
+            onOpenFamilyAI={() => setCurrentRoute('ai')}
+            onOpenRingtoneModal={() => setShowRingtoneModal(true)}
+            onOpenUpdates={() => setSidebarTab('updates')}
+            onOpenUrgent={() => setCurrentRoute('urgent')}
+            onOpenNewGroup={() => setShowNewGroupModal(true)}
+          />
+        ) : (
+          <>
+            {/* Search Input Pill */}
+            <div className="px-3.5 sm:px-4 py-2 shrink-0">
+              <div className="relative">
+                <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={chatSearchQuery}
+                  onChange={(e) => setChatSearchQuery(e.target.value)}
+                  placeholder="Search or start a new chat"
+                  className="w-full bg-slate-100 dark:bg-slate-800/90 text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-500 pl-10 pr-8 py-2.5 rounded-full focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                />
+                {chatSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setChatSearchQuery('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    aria-label="Clear search"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
 
-        {/* Filter Pills Row: All | Unread | Favourites | Groups | + */}
-        {!showArchivedView && (
-          <div className="px-3.5 sm:px-4 pb-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                {
-                  id: 'unread',
-                  label: totalUnreadChatsCount > 0 ? `Unread ${totalUnreadChatsCount}` : 'Unread',
-                },
-                { id: 'favourites', label: 'Favourites' },
-                { id: 'groups', label: 'Groups' },
-              ] as const
-            ).map((pill) => {
-              const active = activeFilter === pill.id;
-              return (
+            {/* Filter Pills Row: All | Unread | Favourites | Groups | + */}
+            {!showArchivedView && (
+              <div className="px-3.5 sm:px-4 pb-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    {
+                      id: 'unread',
+                      label: totalUnreadChatsCount > 0 ? `Unread ${totalUnreadChatsCount}` : 'Unread',
+                    },
+                    { id: 'favourites', label: 'Favourites' },
+                    { id: 'groups', label: 'Groups' },
+                  ] as const
+                ).map((pill) => {
+                  const active = activeFilter === pill.id;
+                  return (
+                    <button
+                      key={pill.id}
+                      type="button"
+                      onClick={() => setActiveFilter(pill.id)}
+                      className={`px-3 py-1 rounded-full text-xs whitespace-nowrap border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-emerald-100/90 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border-emerald-300/80 dark:border-emerald-800 font-bold'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium'
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  );
+                })}
+
                 <button
-                  key={pill.id}
                   type="button"
-                  onClick={() => setActiveFilter(pill.id)}
-                  className={`px-3 py-1 rounded-full text-xs whitespace-nowrap border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-emerald-100/90 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border-emerald-300/80 dark:border-emerald-800 font-bold'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium'
-                  }`}
+                  onClick={() => setShowNewGroupModal(true)}
+                  className="w-7 h-7 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
+                  title="Create New Group"
+                  aria-label="Create New Group"
                 >
-                  {pill.label}
+                  <Plus className="w-3.5 h-3.5" />
                 </button>
-              );
-            })}
+              </div>
+            )}
 
-            <button
-              type="button"
-              onClick={() => setShowNewGroupModal(true)}
-              className="w-7 h-7 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
-              title="Create New Group"
-              aria-label="Create New Group"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Unified Scrollable Chats List */}
-        <div className="flex-1 overflow-y-auto touch-scroll divide-y divide-slate-100/70 dark:divide-slate-800/60">
+            {/* Unified Scrollable Chats List */}
+            <div className="flex-1 overflow-y-auto touch-scroll divide-y divide-slate-100/70 dark:divide-slate-800/60">
           {/* Archived Banner Row */}
           {!showArchivedView &&
             activeFilter === 'all' &&
@@ -1524,59 +1763,131 @@ export const FamilyChatView: React.FC = () => {
               )}
             </>
           )}
-        </div>
-
-        {/* Bottom Bar: Trending Free Google AI Suite (NotebookLM + Real Gemini + Google Flow) */}
-        <div className="px-2 py-1.5 border-t border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-around gap-1 shrink-0">
-          <a
-            href="https://notebooklm.google.com/"
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Open Google NotebookLM — Free AI Notes, PDFs & Audio Overviews (notebooklm.google.com)"
-            className="flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-slate-600 hover:text-emerald-600 hover:bg-emerald-50/70 dark:text-slate-300 dark:hover:text-emerald-400 dark:hover:bg-emerald-950/40 font-semibold text-[11px] transition-colors cursor-pointer"
-          >
-            <div className="px-3 py-0.5 mb-0.5 relative flex items-center justify-center">
-              <BookOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <ExternalLink className="w-2.5 h-2.5 absolute -top-0.5 -right-0.5 text-slate-400" />
             </div>
-            <span>NotebookLM</span>
-          </a>
+          </>
+        )}
 
-          <a
-            href="https://gemini.google.com/app"
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Open Real Google Gemini (gemini.google.com)"
-            className="flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-slate-600 hover:text-blue-600 hover:bg-blue-50/70 dark:text-slate-300 dark:hover:text-blue-400 dark:hover:bg-blue-950/40 font-semibold text-[11px] transition-colors cursor-pointer"
+        {/* WhatsApp-Style 4-Tab Bottom Navigation Bar: Chats | Calls | Updates | Tools */}
+        <nav
+          aria-label="Chat navigation tabs"
+          className="px-2 py-1.5 pb-safe border-t border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-around gap-1 shrink-0"
+        >
+          {/* Chats */}
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarTab('chats');
+              setShowArchivedView(false);
+            }}
+            className={`flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-[11px] transition-colors cursor-pointer ${
+              sidebarTab === 'chats'
+                ? 'text-slate-900 dark:text-white font-extrabold'
+                : 'text-slate-600 dark:text-slate-400 font-semibold hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
           >
-            <div className="px-3 py-0.5 mb-0.5 relative flex items-center justify-center">
+            <div
+              className={`relative px-4 py-1 rounded-full transition-colors ${
+                sidebarTab === 'chats' ? 'bg-emerald-100 dark:bg-emerald-950/75 text-emerald-700 dark:text-emerald-300' : ''
+              }`}
+            >
+              <MessageSquare className="w-5 h-5" />
+              {totalUnreadChatsCount > 0 && (
+                <span className="absolute -top-0.5 right-1.5 min-w-[17px] h-[17px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold flex items-center justify-center">
+                  {totalUnreadChatsCount > 99 ? '99+' : totalUnreadChatsCount}
+                </span>
+              )}
+            </div>
+            <span className="mt-0.5">Chats</span>
+          </button>
+
+          {/* Calls */}
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarTab('calls');
+              setShowArchivedView(false);
+            }}
+            className={`flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-[11px] transition-colors cursor-pointer ${
+              sidebarTab === 'calls'
+                ? 'text-slate-900 dark:text-white font-extrabold'
+                : 'text-slate-600 dark:text-slate-400 font-semibold hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <div
+              className={`relative px-4 py-1 rounded-full transition-colors ${
+                sidebarTab === 'calls' ? 'bg-emerald-100 dark:bg-emerald-950/75 text-emerald-700 dark:text-emerald-300' : ''
+              }`}
+            >
+              <Phone className="w-5 h-5" />
+            </div>
+            <span className="mt-0.5">Calls</span>
+          </button>
+
+          {/* Updates */}
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarTab('updates');
+              setShowArchivedView(false);
+            }}
+            className={`flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-[11px] transition-colors cursor-pointer ${
+              sidebarTab === 'updates'
+                ? 'text-slate-900 dark:text-white font-extrabold'
+                : 'text-slate-600 dark:text-slate-400 font-semibold hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <div
+              className={`relative px-4 py-1 rounded-full transition-colors ${
+                sidebarTab === 'updates' ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white' : ''
+              }`}
+            >
               <svg
                 viewBox="0 0 24 24"
-                className="w-4 h-4 text-blue-600 dark:text-blue-400"
-                fill="currentColor"
+                className="w-5 h-5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
                 aria-hidden="true"
               >
-                <path d="M12 2C12.4 7.3 16.7 11.6 22 12C16.7 12.4 12.4 16.7 12 22C11.6 16.7 7.3 12.4 2 12C7.3 11.6 11.6 7.3 12 2Z" />
+                <path d="M12 3a9 9 0 0 1 7.8 4.5" />
+                <path d="M20.7 10.5a9 9 0 0 1-4.2 9.2" />
+                <path d="M13.5 20.9a9 9 0 0 1-9.2-4.2" />
+                <path d="M3.3 13.5a9 9 0 0 1 4.2-9.2" />
+                <circle cx="12" cy="12" r="4" />
               </svg>
-              <ExternalLink className="w-2.5 h-2.5 absolute -top-0.5 -right-0.5 text-slate-400" />
+              {otherStatusGroups.some((g) => g.hasUnviewed) && (
+                <span className="absolute top-0.5 right-2.5 w-2 h-2 rounded-full bg-emerald-600" />
+              )}
             </div>
-            <span>Gemini</span>
-          </a>
+            <span className="mt-0.5">Updates</span>
+          </button>
 
-          <a
-            href="https://labs.google/fx/tools/flow"
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Open Google Flow — Free AI Video Studio (labs.google/fx/tools/flow)"
-            className="flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-slate-600 hover:text-violet-600 hover:bg-violet-50/70 dark:text-slate-300 dark:hover:text-violet-400 dark:hover:bg-violet-950/40 font-semibold text-[11px] transition-colors cursor-pointer"
+          {/* Tools (Gemini, NotebookLM, Google Flow & Quick Tools) */}
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarTab('tools');
+              setShowArchivedView(false);
+            }}
+            className={`flex-1 flex flex-col items-center justify-center py-1 rounded-xl text-[11px] transition-colors cursor-pointer ${
+              sidebarTab === 'tools'
+                ? 'text-slate-900 dark:text-white font-extrabold'
+                : 'text-slate-600 dark:text-slate-400 font-semibold hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
           >
-            <div className="px-3 py-0.5 mb-0.5 relative flex items-center justify-center">
-              <Film className="w-4 h-4 text-violet-600 dark:text-violet-400" />
-              <ExternalLink className="w-2.5 h-2.5 absolute -top-0.5 -right-0.5 text-slate-400" />
+            <div
+              className={`relative px-4 py-1 rounded-full transition-colors ${
+                sidebarTab === 'tools' ? 'bg-emerald-100 dark:bg-emerald-950/75 text-emerald-700 dark:text-emerald-300' : ''
+              }`}
+            >
+              <Store className="w-5 h-5" />
+              <span className="absolute top-0.5 right-2.5 w-2 h-2 rounded-full bg-emerald-600" />
             </div>
-            <span>Google Flow</span>
-          </a>
-        </div>
+            <span className="mt-0.5">Tools</span>
+          </button>
+        </nav>
       </aside>
 
       {/* ==================== RIGHT PANE: ACTIVE CONVERSATION ==================== */}
@@ -1849,6 +2160,17 @@ export const FamilyChatView: React.FC = () => {
                     <button
                       onClick={() => {
                         setMoreMenuOpen(false);
+                        setIsSearching(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                    >
+                      <Search className="w-4 h-4 text-slate-500" />
+                      <span>Search Messages</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setMoreMenuOpen(false);
                         setShowImportantOnly(!showImportantOnly);
                       }}
                       className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
@@ -1873,6 +2195,28 @@ export const FamilyChatView: React.FC = () => {
                           {unreadCount}
                         </span>
                       )}
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setCurrentRoute('settings');
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                    >
+                      <Settings className="w-4 h-4 text-slate-500" />
+                      <span>Settings</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShowSwitchAccountModal(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left cursor-pointer"
+                    >
+                      <UserCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      <span>Switch account</span>
                     </button>
 
                     <div className="my-1 border-t border-slate-100 dark:border-slate-700" />
@@ -2460,9 +2804,26 @@ export const FamilyChatView: React.FC = () => {
 
       <CameraShareModal
         isOpen={showCameraModal}
-        onClose={() => setShowCameraModal(false)}
+        onClose={() => {
+          setShowCameraModal(false);
+          setCameraTargetMode('share');
+        }}
         personalChats={personalChats}
         chatRoomId={chatRoomId}
+        directTargetLabel={
+          cameraTargetMode === 'status' ? 'Share to Family Status (24h)' : undefined
+        }
+        onCaptureDirect={
+          cameraTargetMode === 'status'
+            ? async (file, captionText) => {
+                await handlePublishStatus({
+                  kind: file.type.startsWith('video/') ? 'video' : 'image',
+                  file,
+                  text: captionText,
+                });
+              }
+            : undefined
+        }
       />
 
       <ForwardMessageModal
@@ -2858,6 +3219,71 @@ export const FamilyChatView: React.FC = () => {
           </div>
         </div>
       </Modal>
+
+      {/* Call Ringtone & Caller Tune Modal */}
+      <CallRingtoneModal
+        isOpen={showRingtoneModal}
+        onClose={() => setShowRingtoneModal(false)}
+        userId={myUid}
+        familyId={family?.id}
+      />
+
+      {/* Add Status Picker Sheet (Text / Music / Layout / Voice / Camera / Gallery) */}
+      <AddStatusPickerSheet
+        isOpen={showAddStatusSheet}
+        onClose={() => setShowAddStatusSheet(false)}
+        onSelectMode={(mode, preloadedFile) => {
+          setStatusComposerMode(mode);
+          setStatusComposerPreloadedFile(preloadedFile || null);
+          setShowStatusComposer(true);
+        }}
+        onOpenCamera={() => {
+          setCameraTargetMode('status');
+          setShowCameraModal(true);
+        }}
+      />
+
+      {/* Full-Screen Family Status Composer & Viewer */}
+      <StatusComposerModal
+        isOpen={showStatusComposer}
+        initialMode={statusComposerMode}
+        initialFile={statusComposerPreloadedFile}
+        onClose={() => {
+          setShowStatusComposer(false);
+          setStatusComposerPreloadedFile(null);
+        }}
+        onPublish={handlePublishStatus}
+      />
+
+      <StatusViewerModal
+        groups={allViewerStatusGroups}
+        initialAuthorId={activeStatusAuthorId}
+        currentUserId={myUid}
+        onClose={() => setActiveStatusAuthorId(null)}
+        onMarkViewed={(status) => {
+          if (!family?.id || !myUid || !user) return;
+          statusService.markStatusViewed({
+            familyId: family.id,
+            statusId: status.id,
+            viewer: {
+              id: myUid,
+              name: user.name || user.fullName || 'Family Member',
+              avatar: user.avatar || user.profileImage || '',
+            },
+          });
+        }}
+        onDeleteStatus={async (statusId) => {
+          if (!family?.id) return;
+          await statusService.deleteStatus(family.id, statusId);
+          showSuccess('Status deleted');
+        }}
+      />
+
+      {/* Switch Account / Family Space Modal */}
+      <SwitchAccountModal
+        isOpen={showSwitchAccountModal}
+        onClose={() => setShowSwitchAccountModal(false)}
+      />
     </div>
   );
 };

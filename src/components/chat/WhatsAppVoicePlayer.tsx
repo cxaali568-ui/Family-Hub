@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
 
 interface WhatsAppVoicePlayerProps {
@@ -17,18 +17,30 @@ const WAVEFORM_BARS = [
 
 const PLAYBACK_RATES = [1, 1.5, 2] as const;
 
+function parseDurationFromFileName(fileName?: string): number {
+  if (!fileName) return 0;
+  const match = fileName.match(/\((\d+)s\)/i);
+  if (!match) return 0;
+  const val = Number(match[1]);
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
 export const WhatsAppVoicePlayer: React.FC<WhatsAppVoicePlayerProps> = ({
   url,
+  fileName,
   isMe,
   viewOnce = false,
   attachmentId,
 }) => {
+  const playerId = useId();
   const storageKey = attachmentId ? `familyhub_voice_vo_${attachmentId}` : '';
+  const fallbackDuration = parseDurationFromFileName(fileName);
   const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [duration, setDuration] = useState(fallbackDuration);
   const [rateIndex, setRateIndex] = useState(0);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [openedViewOnce, setOpenedViewOnce] = useState<boolean>(() => {
     if (!viewOnce || isMe || !storageKey) return false;
     try {
@@ -42,20 +54,60 @@ export const WhatsAppVoicePlayer: React.FC<WhatsAppVoicePlayerProps> = ({
 
   const playbackRate = PLAYBACK_RATES[rateIndex];
 
+  useEffect(() => {
+    if (fallbackDuration > 0 && duration <= 0) {
+      setDuration(fallbackDuration);
+    }
+  }, [fallbackDuration, duration]);
+
+  useEffect(() => {
+    const handleStopOther = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ sourceId?: string }>).detail;
+      if (detail?.sourceId === playerId) return;
+      const audio = audioRef.current;
+      if (audio && !audio.paused) {
+        audio.pause();
+      }
+      setIsPlaying(false);
+    };
+    window.addEventListener('familyhub:audio-play', handleStopOther);
+    window.addEventListener('familyhub:stop-playback', handleStopOther);
+    return () => {
+      window.removeEventListener('familyhub:audio-play', handleStopOther);
+      window.removeEventListener('familyhub:stop-playback', handleStopOther);
+    };
+  }, [playerId]);
+
+  const resolveValidDuration = (audio: HTMLAudioElement | null): number => {
+    if (audio && audio.duration && isFinite(audio.duration) && !isNaN(audio.duration)) {
+      return audio.duration;
+    }
+    return duration > 0 ? duration : fallbackDuration;
+  };
+
   const togglePlay = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (viewOnce && !isMe && openedViewOnce) return;
     const audio = audioRef.current;
     if (!audio) return;
+    setPlaybackError(null);
     audio.playbackRate = playbackRate;
     if (isPlaying) {
       audio.pause();
       setIsPlaying(false);
     } else {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('familyhub:audio-play', { detail: { sourceId: playerId } })
+        );
+      } catch {}
       audio
         .play()
         .then(() => setIsPlaying(true))
-        .catch(console.error);
+        .catch(() => {
+          setIsPlaying(false);
+          setPlaybackError('Audio unavailable on this device');
+        });
     }
   };
 
@@ -72,20 +124,23 @@ export const WhatsAppVoicePlayer: React.FC<WhatsAppVoicePlayerProps> = ({
     e.stopPropagation();
     const audio = audioRef.current;
     const container = waveformRef.current;
-    if (!audio || !container || !audio.duration || !isFinite(audio.duration)) return;
+    const targetDuration = resolveValidDuration(audio);
+    if (!audio || !container || !targetDuration || !isFinite(targetDuration)) return;
 
     const rect = container.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    audio.currentTime = ratio * audio.duration;
-    setCurrentTime(audio.currentTime);
-    setProgress(ratio * 100);
+    if (audio.duration && isFinite(audio.duration)) {
+      audio.currentTime = ratio * audio.duration;
+      setCurrentTime(audio.currentTime);
+      setProgress(ratio * 100);
+    }
   };
 
   const handleTimeUpdate = () => {
     const audio = audioRef.current;
     if (!audio) return;
     const cur = audio.currentTime;
-    const dur = audio.duration && isFinite(audio.duration) ? audio.duration : 0;
+    const dur = resolveValidDuration(audio);
     setCurrentTime(cur);
     if (dur > 0) {
       setProgress(Math.min(100, (cur / dur) * 100));
@@ -96,6 +151,8 @@ export const WhatsAppVoicePlayer: React.FC<WhatsAppVoicePlayerProps> = ({
     const audio = audioRef.current;
     if (audio && audio.duration && isFinite(audio.duration)) {
       setDuration(audio.duration);
+    } else if (fallbackDuration > 0) {
+      setDuration(fallbackDuration);
     }
   };
 
@@ -144,9 +201,16 @@ export const WhatsAppVoicePlayer: React.FC<WhatsAppVoicePlayerProps> = ({
       <audio
         ref={audioRef}
         src={url}
+        playsInline
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
+        onDurationChange={handleLoadedMetadata}
+        onPause={() => setIsPlaying(false)}
         onEnded={handleEnded}
+        onError={() => {
+          setIsPlaying(false);
+          setPlaybackError('Audio format not supported');
+        }}
         preload="metadata"
       />
 
@@ -232,8 +296,8 @@ export const WhatsAppVoicePlayer: React.FC<WhatsAppVoicePlayerProps> = ({
             isMe ? 'text-indigo-100/90' : 'text-slate-500 dark:text-slate-400'
           }`}
         >
-          <span>{formatAudioTime(displayTime)}</span>
-          {viewOnce && (
+          <span>{playbackError || formatAudioTime(displayTime)}</span>
+          {viewOnce && !playbackError && (
             <span
               className="inline-flex items-center gap-1 text-[10px] font-sans font-semibold opacity-90"
               title="View once voice message"

@@ -7,14 +7,11 @@ import { chatService } from '../../services/chatService';
 import { personalChatService } from '../../services/personalChatService';
 import { useBackButtonClose } from '../../hooks/useOverlayDismiss';
 import { PersonalChat } from '../../types';
-import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { Avatar } from '../ui/Avatar';
 import { WhatsAppImageEditorModal } from './WhatsAppImageEditorModal';
 import {
   Camera,
-  Video,
-  Square,
   RefreshCw,
   Upload,
   Send,
@@ -25,6 +22,10 @@ import {
   Loader2,
   RotateCcw,
   SlidersHorizontal,
+  Zap,
+  ZapOff,
+  Image as ImageIcon,
+  Wand2,
 } from 'lucide-react';
 
 interface CameraShareModalProps {
@@ -54,6 +55,16 @@ interface ShareTarget {
   };
 }
 
+type CameraMode = 'video' | 'photo' | 'video_note';
+
+const CAMERA_FILTERS: Array<{ id: string; label: string; css: string }> = [
+  { id: 'normal', label: 'Normal', css: 'none' },
+  { id: 'warm', label: 'Warm', css: 'sepia(0.24) saturate(1.25) brightness(1.04)' },
+  { id: 'cool', label: 'Cool', css: 'hue-rotate(12deg) saturate(1.12) contrast(1.06)' },
+  { id: 'vivid', label: 'Vivid', css: 'saturate(1.45) contrast(1.1)' },
+  { id: 'bw', label: 'B&W', css: 'grayscale(1) contrast(1.15)' },
+];
+
 export const CameraShareModal: React.FC<CameraShareModalProps> = ({
   isOpen,
   onClose,
@@ -74,7 +85,11 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
   const timerRef = useRef<any>(null);
   const filePickerRef = useRef<HTMLInputElement>(null);
 
+  const [cameraMode, setCameraMode] = useState<CameraMode>('photo');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [flashEnabled, setFlashEnabled] = useState(false);
+  const [screenFlashOverlay, setScreenFlashOverlay] = useState(false);
+  const [filterIdx, setFilterIdx] = useState(0);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
@@ -87,6 +102,8 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
   const [caption, setCaption] = useState('');
   const [selectedTargetKeys, setSelectedTargetKeys] = useState<Record<string, boolean>>({});
   const [sending, setSending] = useState(false);
+
+  const activeFilter = CAMERA_FILTERS[filterIdx];
 
   useBackButtonClose(isOpen && !sending && !showImageEditor, onClose, 'camera-share');
 
@@ -108,12 +125,23 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
     setIsRecordingVideo(false);
   };
 
+  const applyTorchConstraint = async (enable: boolean) => {
+    const track = streamRef.current?.getVideoTracks()?.[0];
+    if (!track) return;
+    try {
+      const caps = (track.getCapabilities?.() || {}) as any;
+      if (caps.torch) {
+        await track.applyConstraints({ advanced: [{ torch: enable } as any] });
+      }
+    } catch {}
+  };
+
   const startCameraStream = async (facing: 'environment' | 'user') => {
     stopCameraStream();
     setCameraError(null);
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Live camera preview is unavailable on this browser. Choose an image, video, or file below.');
+      setCameraError('Live camera preview is unavailable on this browser. Choose a photo or video below.');
       return;
     }
 
@@ -138,8 +166,11 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
         await videoPreviewRef.current.play().catch(() => {});
       }
       setCameraReady(true);
+      if (flashEnabled) {
+        void applyTorchConstraint(true);
+      }
     } catch {
-      setCameraError('Camera access blocked or unavailable. You can still upload a photo, video, or file below.');
+      setCameraError('Camera access blocked or unavailable. You can still upload from your gallery.');
     }
   };
 
@@ -158,11 +189,20 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
       setCaption('');
       setSelectedTargetKeys({});
       setRecordSeconds(0);
+      setFlashEnabled(false);
+      setFilterIdx(0);
+      setCameraMode('photo');
     }
     return () => {
       stopCameraStream();
     };
   }, [isOpen, facingMode]);
+
+  useEffect(() => {
+    if (cameraReady) {
+      void applyTorchConstraint(flashEnabled);
+    }
+  }, [flashEnabled, cameraReady]);
 
   useEffect(() => {
     return () => {
@@ -189,22 +229,42 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
     const videoEl = videoPreviewRef.current;
     if (!videoEl || !cameraReady) return;
 
-    const canvas = document.createElement('canvas');
-    canvas.width = videoEl.videoWidth || 1280;
-    canvas.height = videoEl.videoHeight || 720;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const captureFrame = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = videoEl.videoWidth || 1280;
+      canvas.height = videoEl.videoHeight || 720;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) return;
-        const file = new File([blob], `Photo_${Date.now()}.jpg`, { type: 'image/jpeg' });
-        acceptCapturedMedia(file);
-      },
-      'image/jpeg',
-      0.92
-    );
+      if (activeFilter.css !== 'none') {
+        ctx.filter = activeFilter.css;
+      }
+      if (facingMode === 'user') {
+        ctx.translate(canvas.width, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) return;
+          const file = new File([blob], `Photo_${Date.now()}.jpg`, { type: 'image/jpeg' });
+          acceptCapturedMedia(file);
+        },
+        'image/jpeg',
+        0.92
+      );
+    };
+
+    if (flashEnabled) {
+      setScreenFlashOverlay(true);
+      setTimeout(() => {
+        captureFrame();
+        setScreenFlashOverlay(false);
+      }, 140);
+    } else {
+      captureFrame();
+    }
   };
 
   const handleToggleVideoRecord = () => {
@@ -235,9 +295,12 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
       };
 
       recorder.onstop = () => {
-        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'video/webm' });
+        const blob = new Blob(recordedChunksRef.current, {
+          type: recorder.mimeType || 'video/webm',
+        });
         const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
-        const file = new File([blob], `Video_${Date.now()}.${ext}`, {
+        const prefix = cameraMode === 'video_note' ? 'VideoNote' : 'Video';
+        const file = new File([blob], `${prefix}_${Date.now()}.${ext}`, {
           type: blob.type || 'video/webm',
         });
         acceptCapturedMedia(file);
@@ -247,22 +310,39 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
       setIsRecordingVideo(true);
       setRecordSeconds(0);
       timerRef.current = setInterval(() => {
-        setRecordSeconds((s) => s + 1);
+        setRecordSeconds((s) => {
+          const next = s + 1;
+          if (cameraMode === 'video_note' && next >= 60 && mediaRecorderRef.current?.state === 'recording') {
+            mediaRecorderRef.current.stop();
+            setIsRecordingVideo(false);
+            if (timerRef.current) clearInterval(timerRef.current);
+          }
+          return next;
+        });
       }, 1000);
     } catch {
       showError('Video recording is not supported on this device/browser.');
     }
   };
 
+  const handlePrimaryShutter = () => {
+    if (!cameraReady) return;
+    if (cameraMode === 'photo') {
+      handleCapturePhoto();
+    } else {
+      handleToggleVideoRecord();
+    }
+  };
+
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (filePickerRef.current) filePickerRef.current.value = '';
     if (!file) return;
     if (file.size > 25 * 1024 * 1024) {
       showError('File size exceeds 25MB limit.');
       return;
     }
     acceptCapturedMedia(file);
-    if (filePickerRef.current) filePickerRef.current.value = '';
   };
 
   const handleRetake = () => {
@@ -450,9 +530,7 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
     />
   );
 
-  // If an image was captured/picked and WhatsApp Image Editor is open:
-  // - In direct chat mode: Send inside the editor sends immediately!
-  // - In multi-chat share mode: "Apply Edits" saves edited file + caption and returns to destination picker!
+  // WhatsApp Image Editor for captured or gallery image
   if (capturedFile && capturedFile.type.startsWith('image/') && showImageEditor) {
     return (
       <>
@@ -485,49 +563,66 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
     );
   }
 
-  // Full-Screen WhatsApp-Style Camera Stage when capturing
+  // Full-Screen WhatsApp-Style Camera Viewport (matches reference Image 4)
   if (!capturedFile) {
     const cameraView = (
       <div className="fixed inset-0 z-[120] bg-black text-white flex flex-col select-none animate-in fade-in duration-150">
         {hiddenPicker}
 
-        {/* Top Camera Bar */}
-        <div className="flex items-center justify-between px-4 pt-3 pb-2 bg-gradient-to-b from-black/80 to-transparent z-20 shrink-0">
+        {screenFlashOverlay && (
+          <div className="fixed inset-0 z-50 bg-white pointer-events-none" />
+        )}
+
+        {/* Top Bar: Left Close (X) + Center Mode/Rec Indicator + Right Flash Toggle */}
+        <div className="absolute top-0 inset-x-0 z-30 flex items-center justify-between px-4 pt-4 pb-3 bg-gradient-to-b from-black/75 via-black/35 to-transparent">
           <button
             type="button"
             onClick={onClose}
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
+            className="w-10 h-10 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-xs flex items-center justify-center cursor-pointer transition-colors"
             aria-label="Close camera"
           >
             <X className="w-5 h-5" />
           </button>
 
           {isRecordingVideo ? (
-            <div className="px-3 py-1 rounded-full bg-rose-600 text-white text-xs font-bold flex items-center gap-1.5 shadow">
+            <div className="px-3.5 py-1.5 rounded-full bg-rose-600 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-lg">
               <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-              <span>REC {formatTimer(recordSeconds)}</span>
+              <span className="tabular-nums">{formatTimer(recordSeconds)}</span>
             </div>
           ) : (
-            <span className="text-xs font-semibold text-white/80">
-              {directTargetLabel ? `Camera • ${directTargetLabel}` : 'Camera & Share'}
-            </span>
+            <div className="flex items-center gap-2">
+              {activeFilter.id !== 'normal' && (
+                <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-md text-[11px] font-bold">
+                  {activeFilter.label}
+                </span>
+              )}
+              {directTargetLabel && (
+                <span className="px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-md text-[11px] font-semibold text-white/85 truncate max-w-[160px]">
+                  {directTargetLabel}
+                </span>
+              )}
+            </div>
           )}
 
           <button
             type="button"
-            onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
-            title="Switch Camera"
-            aria-label="Switch Camera"
+            onClick={() => setFlashEnabled((f) => !f)}
+            className={`w-10 h-10 rounded-full backdrop-blur-xs flex items-center justify-center cursor-pointer transition-colors ${
+              flashEnabled
+                ? 'bg-amber-400 text-slate-950'
+                : 'bg-black/45 hover:bg-black/65 text-white'
+            }`}
+            title={flashEnabled ? 'Flash On' : 'Flash Off'}
+            aria-label={flashEnabled ? 'Turn flash off' : 'Turn flash on'}
           >
-            <RefreshCw className="w-4.5 h-4.5" />
+            {flashEnabled ? <Zap className="w-4.5 h-4.5 fill-current" /> : <ZapOff className="w-4.5 h-4.5" />}
           </button>
         </div>
 
-        {/* Full-Screen Live Preview */}
-        <div className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden">
+        {/* Full-Screen Live Viewfinder (or Circular Video Note Mask) */}
+        <div className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden bg-black">
           {cameraError ? (
-            <div className="p-6 text-center space-y-4 max-w-sm">
+            <div className="p-6 text-center space-y-4 max-w-sm z-10">
               <Camera className="w-12 h-12 text-slate-400 mx-auto" />
               <p className="text-sm text-slate-300 leading-relaxed">{cameraError}</p>
               <Button
@@ -540,12 +635,22 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
               </Button>
             </div>
           ) : (
-            <>
+            <div
+              className={
+                cameraMode === 'video_note'
+                  ? 'relative w-[min(78vw,340px)] aspect-square rounded-full overflow-hidden ring-4 ring-emerald-500/80 shadow-2xl transition-all duration-200'
+                  : 'relative w-full h-full'
+              }
+            >
               <video
                 ref={videoPreviewRef}
                 playsInline
                 autoPlay
                 muted
+                style={{
+                  filter: activeFilter.css,
+                  transform: facingMode === 'user' ? 'scaleX(-1)' : undefined,
+                }}
                 className="w-full h-full object-cover"
               />
               {!cameraReady && (
@@ -553,53 +658,119 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
                   <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
                 </div>
               )}
-            </>
+            </div>
           )}
         </div>
 
-        {/* Bottom WhatsApp-Style Shutter Controls */}
-        <div className="px-5 pb-6 pt-4 bg-gradient-to-t from-black via-black/85 to-transparent flex items-center justify-between gap-4 shrink-0 pb-safe">
-          <button
-            type="button"
-            onClick={() => filePickerRef.current?.click()}
-            className="w-12 h-12 rounded-full bg-white/12 hover:bg-white/22 flex items-center justify-center cursor-pointer transition-colors"
-            title="Choose from gallery or files"
-            aria-label="Choose from gallery or files"
-          >
-            <Upload className="w-5 h-5" />
-          </button>
+        {/* Bottom WhatsApp-Style Camera Bar (Gallery + Effects | Shutter | Flip) + Mode Tabs */}
+        <div className="relative z-30 bg-gradient-to-t from-black via-black/90 to-transparent pt-4 pb-5 px-5 space-y-4 shrink-0 pb-safe">
+          <div className="max-w-md mx-auto flex items-center justify-between gap-4">
+            {/* Left: Gallery & Filter Effects */}
+            <div className="flex items-center gap-2.5 min-w-[96px]">
+              <button
+                type="button"
+                onClick={() => filePickerRef.current?.click()}
+                className="w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-xs flex items-center justify-center cursor-pointer transition-colors"
+                title="Open Gallery or Files"
+                aria-label="Open gallery"
+              >
+                <ImageIcon className="w-5 h-5" />
+              </button>
 
-          {/* Center Photo Shutter */}
-          <button
-            type="button"
-            disabled={!cameraReady || isRecordingVideo}
-            onClick={handleCapturePhoto}
-            className="w-18 h-18 rounded-full border-4 border-white p-1 flex items-center justify-center cursor-pointer active:scale-95 transition-transform disabled:opacity-40"
-            title="Take Photo"
-            aria-label="Take Photo"
-          >
-            <span className="w-full h-full rounded-full bg-white block" />
-          </button>
+              <button
+                type="button"
+                onClick={() => setFilterIdx((i) => (i + 1) % CAMERA_FILTERS.length)}
+                className={`w-11 h-11 rounded-full backdrop-blur-xs flex items-center justify-center cursor-pointer transition-colors ${
+                  filterIdx !== 0
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'bg-white/15 hover:bg-white/25 text-white'
+                }`}
+                title={`Effects: ${activeFilter.label}`}
+                aria-label="Cycle camera filter"
+              >
+                <Wand2 className="w-4.5 h-4.5" />
+              </button>
+            </div>
 
-          {/* Right Video Record Toggle */}
-          <button
-            type="button"
-            disabled={!cameraReady}
-            onClick={handleToggleVideoRecord}
-            className={`w-12 h-12 rounded-full flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40 ${
-              isRecordingVideo
-                ? 'bg-rose-600 text-white animate-pulse'
-                : 'bg-white/12 hover:bg-white/22 text-white'
-            }`}
-            title={isRecordingVideo ? 'Stop Recording' : 'Record Video'}
-            aria-label={isRecordingVideo ? 'Stop Recording' : 'Record Video'}
-          >
-            {isRecordingVideo ? (
-              <Square className="w-4.5 h-4.5 fill-current" />
-            ) : (
-              <Video className="w-5 h-5" />
-            )}
-          </button>
+            {/* Center: Main Capture / Record Shutter */}
+            <button
+              type="button"
+              disabled={!cameraReady}
+              onClick={handlePrimaryShutter}
+              className={`w-[74px] h-[74px] rounded-full border-[4px] p-1.5 flex items-center justify-center cursor-pointer active:scale-95 transition-all disabled:opacity-40 ${
+                cameraMode === 'photo' ? 'border-white' : 'border-white/90'
+              }`}
+              title={
+                cameraMode === 'photo'
+                  ? 'Take Photo'
+                  : isRecordingVideo
+                  ? 'Stop Recording'
+                  : 'Start Recording'
+              }
+              aria-label={
+                cameraMode === 'photo'
+                  ? 'Take Photo'
+                  : isRecordingVideo
+                  ? 'Stop Recording'
+                  : 'Start Recording'
+              }
+            >
+              {cameraMode === 'photo' ? (
+                <span className="w-full h-full rounded-full bg-white block" />
+              ) : isRecordingVideo ? (
+                <span className="w-7 h-7 rounded-lg bg-rose-600 block animate-pulse" />
+              ) : (
+                <span className="w-full h-full rounded-full bg-rose-600 block" />
+              )}
+            </button>
+
+            {/* Right: Camera Flip Front/Back */}
+            <div className="flex items-center justify-end min-w-[96px]">
+              <button
+                type="button"
+                disabled={isRecordingVideo}
+                onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
+                className="w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-xs flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40"
+                title="Switch Front / Back Camera"
+                aria-label="Flip camera"
+              >
+                <RefreshCw className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Mode Selector Pills Directly Under Shutter: Video | Photo | Video note */}
+          <div className="flex items-center justify-center gap-2">
+            {(
+              [
+                { id: 'video', label: 'Video' },
+                { id: 'photo', label: 'Photo' },
+                { id: 'video_note', label: 'Video note' },
+              ] as const
+            ).map((mode) => {
+              const active = cameraMode === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  disabled={isRecordingVideo}
+                  onClick={() => {
+                    setCameraMode(mode.id);
+                    if (mode.id === 'video_note') {
+                      setFacingMode('user');
+                    }
+                  }}
+                  className={`px-4 py-1.5 rounded-full text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                    active
+                      ? 'bg-white/20 text-white'
+                      : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
     );
@@ -607,114 +778,117 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
     return typeof document !== 'undefined' ? createPortal(cameraView, document.body) : cameraView;
   }
 
-  // Media Preview & Share Destination Modal (for video/file or multi-chat image share)
-  return (
-    <Modal isOpen={isOpen} onClose={() => !sending && onClose()} title="Preview & Send Media" maxWidth="md">
+  // Full-Screen Preview & Share Destination View (for recorded video / non-image file / multi-chat image share)
+  const previewView = (
+    <div className="fixed inset-0 z-[125] bg-slate-950 text-white flex flex-col animate-in fade-in duration-150">
       {hiddenPicker}
-      <div className="space-y-3.5">
-        <div className="relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-center max-h-60">
+
+      {/* Top Header */}
+      <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 shrink-0">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => !sending && onClose()}
+            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+            aria-label="Close"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <span className="text-sm font-extrabold">Preview & Send</span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {capturedFile.type.startsWith('image/') && (
+            <button
+              type="button"
+              onClick={() => setShowImageEditor(true)}
+              disabled={sending}
+              className="px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" /> Edit
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleRetake}
+            disabled={sending}
+            className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Retake
+          </button>
+        </div>
+      </div>
+
+      {/* Center Media Preview */}
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        <div className="flex-1 min-h-[220px] flex items-center justify-center p-4 bg-black">
           {capturedFile.type.startsWith('image/') && previewObjectUrl ? (
             <img
               src={previewObjectUrl}
               alt={capturedFile.name}
-              className="max-h-60 w-auto object-contain"
+              className="max-h-full max-w-full object-contain rounded-xl"
             />
           ) : capturedFile.type.startsWith('video/') && previewObjectUrl ? (
             <video
               src={previewObjectUrl}
               controls
               playsInline
-              className="max-h-60 w-full bg-black"
+              autoPlay
+              className={`max-h-full max-w-full bg-black ${
+                cameraMode === 'video_note' ? 'rounded-full aspect-square object-cover w-72 h-72' : 'rounded-xl'
+              }`}
             />
           ) : (
-            <div className="p-5 flex items-center gap-3 text-white">
-              <FileText className="w-8 h-8 text-amber-400 shrink-0" />
+            <div className="p-6 rounded-2xl bg-white/10 flex items-center gap-3">
+              <FileText className="w-9 h-9 text-amber-400 shrink-0" />
               <div className="min-w-0">
-                <p className="text-xs font-bold truncate">{capturedFile.name}</p>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-sm font-bold truncate">{capturedFile.name}</p>
+                <p className="text-xs text-slate-400">
                   {(capturedFile.size / 1024).toFixed(1)} KB
                 </p>
               </div>
             </div>
           )}
-
-          <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
-            {capturedFile.type.startsWith('image/') && (
-              <button
-                type="button"
-                onClick={() => setShowImageEditor(true)}
-                disabled={sending}
-                className="px-2.5 py-1 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow"
-              >
-                <SlidersHorizontal className="w-3 h-3" /> Edit
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={handleRetake}
-              disabled={sending}
-              className="px-2.5 py-1 rounded-full bg-black/75 hover:bg-black/90 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" /> Change
-            </button>
-          </div>
         </div>
 
-        <input
-          type="text"
-          value={caption}
-          onChange={(e) => setCaption(e.target.value)}
-          placeholder="Add a caption (optional)..."
-          className="w-full px-3.5 py-2 text-xs sm:text-sm rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-        />
-
-        {onCaptureDirect ? (
-          <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/70 dark:border-emerald-800/50 text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center justify-between">
-            <span>Sending to: <strong>{directTargetLabel || 'Current Chat'}</strong></span>
-            <Check className="w-4 h-4 text-emerald-600" />
-          </div>
-        ) : (
-          <div>
-            <p className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-              Share with Member or Group ({selectedList.length} selected)
-            </p>
-            <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900">
+        {/* Share Targets Sidebar when opened from main Camera FAB */}
+        {!onCaptureDirect && (
+          <div className="w-full lg:w-96 bg-slate-900 border-t lg:border-t-0 lg:border-l border-white/10 flex flex-col max-h-[42vh] lg:max-h-none">
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+              <p className="text-xs font-bold text-slate-200">
+                Send to chats ({selectedList.length} selected)
+              </p>
+            </div>
+            <div className="flex-1 overflow-y-auto divide-y divide-white/5">
               {shareTargets.map((target) => {
                 const checked = Boolean(selectedTargetKeys[target.key]);
                 return (
                   <div
                     key={target.key}
                     onClick={() => toggleTarget(target.key)}
-                    className={`p-2.5 flex items-center justify-between gap-2.5 cursor-pointer transition-colors ${
-                      checked
-                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    className={`px-4 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer transition-colors ${
+                      checked ? 'bg-emerald-950/50' : 'hover:bg-white/5'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex items-center gap-3 min-w-0">
                       {target.isGroup && !target.avatar ? (
-                        <div className="w-8 h-8 rounded-full bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                        <div className="w-9 h-9 rounded-full bg-emerald-900/70 text-emerald-300 flex items-center justify-center shrink-0">
                           <Users className="w-4 h-4" />
                         </div>
                       ) : (
                         <Avatar src={target.avatar} name={target.label} size="sm" />
                       )}
                       <div className="min-w-0">
-                        <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                          {target.label}
-                        </p>
+                        <p className="text-xs font-bold text-white truncate">{target.label}</p>
                         <p className="text-[10px] text-slate-400 truncate">{target.subtitle}</p>
                       </div>
                     </div>
-
                     <span
                       className={`w-5 h-5 rounded-full flex items-center justify-center border shrink-0 transition-colors ${
-                        checked
-                          ? 'bg-emerald-600 border-emerald-600 text-white'
-                          : 'border-slate-300 dark:border-slate-600'
+                        checked ? 'bg-emerald-500 border-emerald-500 text-slate-950' : 'border-slate-500'
                       }`}
                     >
-                      {checked && <Check className="w-3 h-3" />}
+                      {checked && <Check className="w-3 h-3 stroke-[3]" />}
                     </span>
                   </div>
                 );
@@ -722,23 +896,30 @@ export const CameraShareModal: React.FC<CameraShareModalProps> = ({
             </div>
           </div>
         )}
-
-        <div className="flex justify-end gap-2 pt-1">
-          <Button variant="outline" size="sm" onClick={onClose} disabled={sending}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            loading={sending}
-            disabled={!onCaptureDirect && selectedList.length === 0}
-            onClick={() => handleSendToSelected()}
-            icon={<Send className="w-3.5 h-3.5" />}
-          >
-            {onCaptureDirect ? 'Send Now' : `Send to ${selectedList.length || ''}`}
-          </Button>
-        </div>
       </div>
-    </Modal>
+
+      {/* Bottom Caption + Send */}
+      <div className="px-4 py-3 bg-slate-900 border-t border-white/10 flex items-center gap-2.5 shrink-0 pb-safe">
+        <input
+          type="text"
+          value={caption}
+          onChange={(e) => setCaption(e.target.value)}
+          placeholder="Add a caption..."
+          className="flex-1 px-4 py-3 text-sm rounded-full bg-[#1F2C34] text-white placeholder:text-slate-400 border border-white/10 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+        />
+        <button
+          type="button"
+          disabled={sending || (!onCaptureDirect && selectedList.length === 0)}
+          onClick={() => handleSendToSelected()}
+          className="w-12 h-12 rounded-full bg-emerald-500 hover:bg-emerald-600 text-white flex items-center justify-center shadow-lg cursor-pointer disabled:opacity-40 shrink-0"
+          title="Send"
+          aria-label="Send"
+        >
+          {sending ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5 ml-0.5" />}
+        </button>
+      </div>
+    </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(previewView, document.body) : previewView;
 };

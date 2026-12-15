@@ -15,11 +15,12 @@ import {
   hasTurnServerConfigured,
   getPeerPairId,
   resolveUploadedPhotoUrl,
-  playRingtonePulse,
+  unlockCallAudioContext,
   playCallConnectedChime,
   playCallEndedChime,
   playSoundboardChime,
 } from '../services/callService';
+import { ringtoneService, SharedCallerTune } from '../services/ringtoneService';
 import {
   CallPushPermissionState,
   dismissIncomingCallNotification,
@@ -81,6 +82,9 @@ interface CallContextValue {
   callPushPermission: CallPushPermissionState;
   enableCallNotifications: () => Promise<void>;
   floatingReactions: FloatingCallReaction[];
+  outgoingCallerTune: SharedCallerTune | null;
+  ringtoneAutoplayBlocked: boolean;
+  unlockRingtoneAudio: () => void;
   captionsEnabled: boolean;
   toggleCaptions: () => void;
   autoTranslateCaptions: boolean;
@@ -150,6 +154,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const [floatingReactions, setFloatingReactions] = useState<FloatingCallReaction[]>([]);
+  const [outgoingCallerTune, setOutgoingCallerTune] = useState<SharedCallerTune | null>(null);
+  const [ringtoneAutoplayBlocked, setRingtoneAutoplayBlocked] = useState(false);
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [autoTranslateCaptions, setAutoTranslateCaptions] = useState(true);
   const [activeCaption, setActiveCaption] = useState<CallCaption | null>(null);
@@ -418,6 +424,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCallDurationSec(0);
     setMediaWarning(null);
     setCallConnectionState('idle');
+    setOutgoingCallerTune(null);
+    setRingtoneAutoplayBlocked(false);
     setCaptionsEnabled(false);
     setActiveCaption(null);
     prevStatusRef.current = null;
@@ -554,7 +562,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [activeCall?.id]);
 
-  // Play gentle incoming or outgoing ringtone pulses while ringing
+  // Sync ringtone preset preference when user signs in
+  useEffect(() => {
+    if (authReady && user?.id) {
+      void ringtoneService.syncFromCloud(auth.currentUser?.uid || user.id);
+    }
+  }, [authReady, user?.id]);
+
+  // Play selected incoming ringtone OR callee's Caller Tune while ringing, stopping immediately once attended
   useEffect(() => {
     const myUid = auth.currentUser?.uid || user?.id;
     const isIncomingRinging = Boolean(incomingCall && !activeCall);
@@ -564,15 +579,78 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         activeCall.callerId === myUid
     );
 
-    if (!isIncomingRinging && !isOutgoingRinging) return;
+    if (!isIncomingRinging && !isOutgoingRinging) {
+      ringtoneService.stopActivePlayback();
+      setOutgoingCallerTune(null);
+      setRingtoneAutoplayBlocked(false);
+      return;
+    }
 
-    playRingtonePulse(isIncomingRinging);
-    const timer = setInterval(() => {
-      playRingtonePulse(isIncomingRinging);
-    }, 2600);
+    let cancelled = false;
+    setRingtoneAutoplayBlocked(false);
 
-    return () => clearInterval(timer);
-  }, [incomingCall?.id, activeCall?.id, activeCall?.status, activeCall?.callerId, user?.id]);
+    if (isIncomingRinging) {
+      setOutgoingCallerTune(null);
+      void ringtoneService.startIncomingRingtone(myUid, {
+        loop: true,
+        onAutoplayBlocked: () => {
+          if (!cancelled) setRingtoneAutoplayBlocked(true);
+        },
+      });
+      return () => {
+        cancelled = true;
+        ringtoneService.stopActivePlayback();
+      };
+    }
+
+    // Outgoing Ringing: fetch callee's Caller Tune (video / audio / preset) & play until attended/ended
+    const primaryCalleeId = !activeCall?.isGroup ? activeCall?.calleeIds?.[0] : undefined;
+    const runOutgoing = async () => {
+      const tune = primaryCalleeId
+        ? await ringtoneService.getUserCallerTune(activeCall?.familyId, primaryCalleeId)
+        : null;
+      if (cancelled) return;
+      setOutgoingCallerTune(tune);
+      await ringtoneService.startOutgoingCallerTune(tune, {
+        fallbackPreset: ringtoneService.getPreference(myUid).presetId,
+        onAutoplayBlocked: () => {
+          if (!cancelled) setRingtoneAutoplayBlocked(true);
+        },
+      });
+    };
+
+    void runOutgoing();
+
+    return () => {
+      cancelled = true;
+      ringtoneService.stopActivePlayback();
+      setOutgoingCallerTune(null);
+    };
+  }, [
+    incomingCall?.id,
+    activeCall?.id,
+    activeCall?.status,
+    activeCall?.callerId,
+    activeCall?.familyId,
+    activeCall?.isGroup,
+    user?.id,
+  ]);
+
+  const unlockRingtoneAudio = useCallback(() => {
+    const myUid = auth.currentUser?.uid || user?.id;
+    unlockCallAudioContext();
+    setRingtoneAutoplayBlocked(false);
+
+    if (incomingCall && !activeCall) {
+      void ringtoneService.startIncomingRingtone(myUid, { loop: true });
+      return;
+    }
+    if (activeCall && activeCall.status === 'ringing' && activeCall.callerId === myUid) {
+      void ringtoneService.startOutgoingCallerTune(outgoingCallerTune, {
+        fallbackPreset: ringtoneService.getPreference(myUid).presetId,
+      });
+    }
+  }, [incomingCall, activeCall, outgoingCallerTune, user?.id]);
 
   // Outgoing Ringing Timeout (45 seconds)
   useEffect(() => {
@@ -1172,6 +1250,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const startCall = useCallback(
     async (input: StartCallInput) => {
       if (!user) return;
+      unlockCallAudioContext();
       if (activeCallRef.current) {
         showError('You already have an active call. End it or invite people to join it.');
         return;
@@ -1364,6 +1443,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const acceptIncomingCall = useCallback(
     async (call: CallSession, options?: { audioOnly?: boolean }) => {
       if (!user) return;
+      unlockCallAudioContext();
+      ringtoneService.stopActivePlayback();
       const fbUser = await waitForAuthReady();
       const myUid = fbUser?.uid || user.id;
       if (!myUid) return;
@@ -2221,6 +2302,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         callPushPermission,
         enableCallNotifications,
         floatingReactions,
+        outgoingCallerTune,
+        ringtoneAutoplayBlocked,
+        unlockRingtoneAudio,
         captionsEnabled,
         toggleCaptions,
         autoTranslateCaptions,

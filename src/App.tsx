@@ -4,7 +4,7 @@
  * @license Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ThemeProvider } from './context/ThemeContext';
 import { LanguageProvider } from './context/LanguageContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -80,6 +80,12 @@ const MainContent: React.FC = () => {
 const AuthenticatedFamilyRouter: React.FC = () => {
   const { loadingFamilies, hasNoFamily, currentFamily } = useFamily();
   const [forceOnboarding, setForceOnboarding] = useState(false);
+
+  useEffect(() => {
+    const handleOpen = () => setForceOnboarding(true);
+    window.addEventListener('familyhub:open-onboarding', handleOpen);
+    return () => window.removeEventListener('familyhub:open-onboarding', handleOpen);
+  }, []);
 
   if (loadingFamilies) {
     return (

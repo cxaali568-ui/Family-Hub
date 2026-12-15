@@ -25,6 +25,10 @@ import {
 } from 'firebase/storage';
 import { auth, db, storage, waitForAuthReady } from '../lib/firebase';
 import {
+  assertFirestoreDocSizeSafe,
+  fileToSafeDataUrl,
+} from '../utils/mediaUploadSafety';
+import {
   PersonalChat,
   PersonalMessage,
   PersonalChatParticipant,
@@ -640,6 +644,8 @@ class PersonalChatService {
       );
     }
 
+    assertFirestoreDocSizeSafe(cleanMsgPayload);
+
     // 2. Commit message document to Firestore (surface errors if online rather than silently faking!)
     try {
       await setDoc(newDocRef, cleanMsgPayload);
@@ -742,7 +748,7 @@ class PersonalChatService {
 
     return new Promise((resolve, reject) => {
       const uploadTask = uploadBytesResumable(storageRef, file, {
-        contentType: file.type,
+        contentType: file.type || undefined,
       });
 
       uploadTask.on(
@@ -754,31 +760,26 @@ class PersonalChatService {
           }
         },
         async (error) => {
-          console.warn("Personal chat storage upload error, using resilient data URL fallback:", error);
-          try {
-            const reader = new FileReader();
-            reader.onload = () => {
-              const dataUrl = reader.result as string;
-              resolve({
-                id: `att-${Date.now()}`,
-                fileName: file.name,
-                fileType,
-                fileSize: file.size,
-                url: dataUrl,
-                previewUrl: isImage ? dataUrl : '',
-              });
-            };
-            reader.onerror = () => reject(error);
-            reader.readAsDataURL(file);
-          } catch {
-            reject(error);
+          console.warn('Personal chat storage upload error, trying compressed safe fallback:', error);
+          const safeDataUrl = await fileToSafeDataUrl(file);
+          if (safeDataUrl) {
+            resolve({
+              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              fileName: file.name,
+              fileType,
+              fileSize: file.size,
+              url: safeDataUrl,
+              previewUrl: isImage ? safeDataUrl : '',
+            });
+            return;
           }
+          reject(new Error(`Could not upload "${file.name}". Check your network and tap Retry.`));
         },
         async () => {
           try {
             const downloadUrl = await getDownloadURL(uploadTask.snapshot.ref);
             resolve({
-              id: `att-${Date.now()}`,
+              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               fileName: file.name,
               fileType,
               fileSize: file.size,
@@ -804,14 +805,25 @@ class PersonalChatService {
     onProgress?: (percent: number) => void;
   }): Promise<Attachment> {
     const { familyId, chatId, blob, durationSeconds, onProgress } = params;
-    const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
-    const fileName = `Voice Note (${Math.round(durationSeconds)}s).${ext}`;
+    const rawType = (blob.type || 'audio/webm').toLowerCase();
+    const cleanContentType = rawType.split(';')[0].trim() || 'audio/webm';
+    const ext =
+      rawType.includes('mp4') || rawType.includes('m4a')
+        ? 'm4a'
+        : rawType.includes('ogg')
+        ? 'ogg'
+        : rawType.includes('aac')
+        ? 'aac'
+        : rawType.includes('mpeg') || rawType.includes('mp3')
+        ? 'mp3'
+        : 'webm';
+    const fileName = `Voice Note (${Math.max(1, Math.round(durationSeconds))}s).${ext}`;
     const storagePath = `families/${familyId}/personalChats/${chatId}/voice_${Date.now()}.${ext}`;
     const storageRef = ref(storage, storagePath);
 
     return new Promise((resolve, reject) => {
       const uploadTask = uploadBytesResumable(storageRef, blob, {
-        contentType: blob.type || 'audio/webm',
+        contentType: cleanContentType,
       });
 
       uploadTask.on(
@@ -823,7 +835,11 @@ class PersonalChatService {
           }
         },
         async (error) => {
-          console.warn("Storage upload error for personal voice message, using data URL fallback:", error);
+          console.warn("Storage upload error for personal voice message, checking fallback:", error);
+          if (blob.size > 700 * 1024) {
+            reject(new Error('Voice note upload failed. Check your connection and try again.'));
+            return;
+          }
           try {
             const reader = new FileReader();
             reader.onload = () => {

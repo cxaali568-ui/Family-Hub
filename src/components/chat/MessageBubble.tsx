@@ -5,6 +5,8 @@ import { useToast } from '../../context/ToastContext';
 import { formatMessageTimestamp } from '../../utils/dateUtils';
 import { StickerBubbleCard } from './StickerBubbleCard';
 import { WhatsAppVoicePlayer } from './WhatsAppVoicePlayer';
+import { MessageReadAloudButton } from './MessageReadAloudButton';
+import { ttsService } from '../../services/ttsService';
 import { aiService } from '../../services/aiService';
 import { useBackButtonClose, useClickOutside } from '../../hooks/useOverlayDismiss';
 import {
@@ -75,12 +77,20 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const [copied, setCopied] = useState(false);
   const [translatedText, setTranslatedText] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(
+    () => ttsService.getState().activeId === message.id && ttsService.getState().status !== 'idle'
+  );
   const bubbleRootRef = useRef<HTMLDivElement>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const touchStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTriggeredRef = useRef(false);
   const { showError } = useToast();
+
+  React.useEffect(() => {
+    return ttsService.subscribe((st) => {
+      setIsSpeaking(st.activeId === message.id && st.status !== 'idle');
+    });
+  }, [message.id]);
 
   useClickOutside(
     bubbleRootRef,
@@ -140,26 +150,15 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   };
 
   const handleSpeakMessage = () => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !message.text.trim()) {
+    if (!ttsService.isSupported() || !message.text.trim()) {
       showError('Voice read-aloud is not supported on this browser.');
       return;
     }
     if (isSpeaking) {
-      window.speechSynthesis.cancel();
-      setIsSpeaking(false);
+      ttsService.stop();
       return;
     }
-    try {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(message.text);
-      utterance.rate = 0.98;
-      utterance.onend = () => setIsSpeaking(false);
-      utterance.onerror = () => setIsSpeaking(false);
-      setIsSpeaking(true);
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      setIsSpeaking(false);
-    }
+    ttsService.speak(message.id, message.text);
   };
 
   const handleSaveEdit = async () => {
@@ -764,6 +763,15 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               </div>
             )}
           </div>
+
+          {/* Subtle Message Read-Aloud control directly below each text message */}
+          {!isDeleted && !isEditing && !isAutoVoiceCaption && Boolean(message.text?.trim()) && (
+            <MessageReadAloudButton
+              messageId={message.id}
+              text={message.text}
+              alignRight={isCurrentUser}
+            />
+          )}
 
           {/* Delete Confirmation Box (Delete for Me / Delete for Everyone) */}
           {showDeleteConfirm && (

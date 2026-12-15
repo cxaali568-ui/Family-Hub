@@ -6,6 +6,7 @@ import { useToast } from '../../context/ToastContext';
 import { useBackButtonClose } from '../../hooks/useOverlayDismiss';
 import { auth, db } from '../../lib/firebase';
 import { resolveUploadedPhotoUrl } from '../../services/callService';
+import { ringtoneService } from '../../services/ringtoneService';
 import { familyService } from '../../services/familyService';
 import { personalChatService } from '../../services/personalChatService';
 import { Avatar } from '../ui/Avatar';
@@ -41,6 +42,9 @@ import {
   Headphones,
   ArrowLeftRight,
   ChevronDown,
+  Music,
+  Plus,
+  VolumeX,
 } from 'lucide-react';
 
 type VideoFilterId = 'normal' | 'warm' | 'cool' | 'vintage' | 'neon';
@@ -65,14 +69,27 @@ const VIDEO_FILTERS: Array<{ id: VideoFilterId; label: string; css: string }> = 
   { id: 'neon', label: 'Vivid', css: 'saturate(1.45) contrast(1.08)' },
 ];
 
-const SOUNDBOARD_ITEMS = [
+const QUICK_REACTIONS = [
   { emoji: '❤️', label: 'Love' },
   { emoji: '😂', label: 'Haha' },
-  { emoji: '👏', label: 'Bravo' },
-  { emoji: '🎉', label: 'Cheers' },
+  { emoji: '🥰', label: 'Lovely' },
+  { emoji: '😘', label: 'Kiss' },
   { emoji: '🔥', label: 'Fire' },
-  { emoji: '🥳', label: 'Celebrate' },
+  { emoji: '👏', label: 'Bravo' },
 ];
+
+const EXTRA_REACTIONS = [
+  { emoji: '🤣', label: 'ROFL' },
+  { emoji: '🫶', label: 'Adore' },
+  { emoji: '🎉', label: 'Party' },
+  { emoji: '🤯', label: 'Mind Blown' },
+  { emoji: '😭', label: 'Dramatic' },
+  { emoji: '🫂', label: 'Hug' },
+  { emoji: '🥳', label: 'Cheers' },
+  { emoji: '🤩', label: 'Wow' },
+];
+
+const ALL_REACTIONS = [...QUICK_REACTIONS, ...EXTRA_REACTIONS];
 
 function formatDuration(sec: number): string {
   const hrs = Math.floor(sec / 3600);
@@ -235,6 +252,9 @@ export const CallOverlay: React.FC = () => {
     callPushPermission,
     enableCallNotifications,
     floatingReactions,
+    outgoingCallerTune,
+    ringtoneAutoplayBlocked,
+    unlockRingtoneAudio,
     captionsEnabled,
     toggleCaptions,
     autoTranslateCaptions,
@@ -273,6 +293,17 @@ export const CallOverlay: React.FC = () => {
   const [showParticipantsSheet, setShowParticipantsSheet] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [audioUnlockCount, setAudioUnlockCount] = useState(0);
+
+  // Fast game-like reaction streak & sparkle particles
+  const [reactionStreak, setReactionStreak] = useState<{ emoji: string; count: number } | null>(null);
+  const [burstParticles, setBurstParticles] = useState<
+    Array<{ id: string; emoji: string; xPercent: number }>
+  >([]);
+  const streakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Outgoing Caller Tune Video element ref + unmuted autoplay fallback
+  const callerTuneVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [callerTuneVideoMutedFallback, setCallerTuneVideoMutedFallback] = useState(false);
 
   // Draggable floating preview window state (works smoothly with touch & mouse)
   const [pipCoords, setPipCoords] = useState<{ x: number; y: number } | null>(null);
@@ -375,6 +406,103 @@ export const CallOverlay: React.FC = () => {
     setInviteSearch('');
     setDirectoryResults([]);
   }, [activeCall?.id]);
+
+  // Load foreground custom video ringtone clip backdrop if user configured one
+  const [incomingVideoClipUrl, setIncomingVideoClipUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!incomingCall || activeCall) {
+      setIncomingVideoClipUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    let cancelled = false;
+    let createdObjectUrl: string | null = null;
+    ringtoneService.getCustomClipUrl(myUid).then((clip) => {
+      if (cancelled) {
+        if (clip?.isObjectUrl && clip.url) URL.revokeObjectURL(clip.url);
+        return;
+      }
+      if (clip?.mediaType === 'video') {
+        createdObjectUrl = clip.isObjectUrl ? clip.url : null;
+        setIncomingVideoClipUrl(clip.url);
+      } else if (clip?.isObjectUrl && clip.url) {
+        URL.revokeObjectURL(clip.url);
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+    };
+  }, [incomingCall?.id, activeCall, myUid]);
+
+  // Attempt unmuted Caller Tune Video playback while ringing; fallback cleanly if browser blocks audio
+  useEffect(() => {
+    const isOutgoingVideoTune = Boolean(
+      activeCall &&
+        activeCall.status === 'ringing' &&
+        activeCall.callerId === myUid &&
+        outgoingCallerTune?.mode === 'custom' &&
+        outgoingCallerTune.mediaType === 'video' &&
+        outgoingCallerTune.mediaUrl
+    );
+    if (!isOutgoingVideoTune) {
+      setCallerTuneVideoMutedFallback(false);
+      return;
+    }
+    const vid = callerTuneVideoRef.current;
+    if (!vid) return;
+    vid.muted = false;
+    vid.volume = 0.9;
+    vid.play().catch(() => {
+      vid.muted = true;
+      setCallerTuneVideoMutedFallback(true);
+      vid.play().catch(() => {});
+    });
+  }, [
+    activeCall?.id,
+    activeCall?.status,
+    activeCall?.callerId,
+    myUid,
+    outgoingCallerTune?.mode,
+    outgoingCallerTune?.mediaType,
+    outgoingCallerTune?.mediaUrl,
+  ]);
+
+  const triggerFastReaction = useCallback(
+    (emoji: string, label?: string) => {
+      if (!activeCall) return;
+      if (streakTimerRef.current) clearTimeout(streakTimerRef.current);
+      setReactionStreak((prev) => ({
+        emoji,
+        count: prev && prev.emoji === emoji ? Math.min(99, prev.count + 1) : 1,
+      }));
+      streakTimerRef.current = setTimeout(() => {
+        setReactionStreak(null);
+      }, 1500);
+
+      const extras = [0, 1].map((idx) => ({
+        id: `burst_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        emoji,
+        xPercent: Math.min(86, Math.max(12, 22 + Math.floor(Math.random() * 58))),
+      }));
+      setBurstParticles((prev) => [...prev.slice(-14), ...extras]);
+      setTimeout(() => {
+        const ids = new Set(extras.map((p) => p.id));
+        setBurstParticles((prev) => prev.filter((p) => !ids.has(p.id)));
+      }, 2200);
+
+      void sendReaction(emoji, label);
+    },
+    [activeCall, sendReaction]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (streakTimerRef.current) clearTimeout(streakTimerRef.current);
+    };
+  }, []);
 
   // Clear invalid expanded target if a peer leaves or local video turns off
   useEffect(() => {
@@ -649,9 +777,18 @@ export const CallOverlay: React.FC = () => {
 
     return (
       <div className="fixed inset-0 z-[80] bg-[#0B141A] text-white flex flex-col justify-between overflow-hidden select-none animate-in fade-in duration-200">
-        {/* Soft Atmospheric Caller Photo Backdrop */}
+        {/* Soft Atmospheric Caller Photo or Custom Video Ringtone Backdrop */}
         <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          {incomingPhoto ? (
+          {incomingVideoClipUrl ? (
+            <video
+              src={incomingVideoClipUrl}
+              autoPlay
+              loop
+              muted
+              playsInline
+              className="w-full h-full object-cover opacity-45 scale-105"
+            />
+          ) : incomingPhoto ? (
             <img
               src={incomingPhoto}
               alt=""
@@ -676,6 +813,17 @@ export const CallOverlay: React.FC = () => {
               {incomingCall.type === 'video' ? 'Video Call' : 'Voice Call'}
             </span>
           </p>
+
+          {ringtoneAutoplayBlocked && (
+            <button
+              type="button"
+              onClick={unlockRingtoneAudio}
+              className="mt-1 px-4 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              <span>Tap to hear ringtone</span>
+            </button>
+          )}
 
           {callPushPermission === 'default' && (
             <button
@@ -1152,6 +1300,74 @@ export const CallOverlay: React.FC = () => {
               );
             })}
           </div>
+        ) : activeCall.status === 'ringing' &&
+          activeCall.callerId === myUid &&
+          outgoingCallerTune?.mode === 'custom' &&
+          outgoingCallerTune.mediaType === 'video' &&
+          outgoingCallerTune.mediaUrl ? (
+          /* Outgoing Caller Tune Video (plays automatically until call is answered/ended) */
+          <div className="relative w-full h-full flex flex-col items-center justify-center text-center px-4 sm:px-6 overflow-hidden">
+            <video
+              src={outgoingCallerTune.mediaUrl}
+              autoPlay
+              loop
+              muted
+              playsInline
+              className="pointer-events-none absolute inset-0 w-full h-full object-cover opacity-35 blur-2xl scale-110"
+            />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/75 via-black/40 to-black/90" />
+
+            <div className="relative z-10 flex flex-col items-center max-w-md w-full gap-4">
+              <div className="relative w-full max-w-[300px] sm:max-w-[340px] aspect-[9/14] max-h-[50vh] rounded-3xl overflow-hidden bg-black/90 border border-white/20 shadow-[0_24px_60px_rgba(0,0,0,0.75)]">
+                <video
+                  ref={callerTuneVideoRef}
+                  src={outgoingCallerTune.mediaUrl}
+                  autoPlay
+                  loop
+                  playsInline
+                  muted={callerTuneVideoMutedFallback}
+                  className="w-full h-full object-cover"
+                />
+                <div className="pointer-events-none absolute inset-x-0 top-0 p-3 bg-gradient-to-b from-black/75 to-transparent flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-300">
+                    <Music className="w-3.5 h-3.5" />
+                    Caller Tune
+                  </span>
+                  <span className="text-[11px] text-white/75 truncate">
+                    {outgoingCallerTune.fileName || 'Playing until answered'}
+                  </span>
+                </div>
+                {callerTuneVideoMutedFallback && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const v = callerTuneVideoRef.current;
+                      if (v) {
+                        v.muted = false;
+                        v.volume = 0.9;
+                        v.play().catch(() => {});
+                      }
+                      setCallerTuneVideoMutedFallback(false);
+                    }}
+                    className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 shadow-lg cursor-pointer"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" />
+                    <span>Tap for sound</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <h3 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
+                  {callTitle}
+                </h3>
+                <p className="text-xs sm:text-sm text-emerald-300 font-medium">
+                  Ringing · Stops when answered
+                </p>
+              </div>
+            </div>
+          </div>
         ) : (
           /* Audio / Connecting Call Portrait Centerpiece */
           <div className="relative w-full h-full flex flex-col items-center justify-center text-center px-6">
@@ -1193,11 +1409,39 @@ export const CallOverlay: React.FC = () => {
                 </div>
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <h3 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
                   {callTitle}
                 </h3>
                 <p className="text-sm text-slate-300 font-medium">{voiceCenterStatus}</p>
+
+                {activeCall.status === 'ringing' &&
+                  activeCall.callerId === myUid &&
+                  outgoingCallerTune?.mode === 'custom' &&
+                  outgoingCallerTune.mediaType === 'audio' && (
+                    <p className="text-xs font-semibold text-emerald-300 flex items-center justify-center gap-1.5">
+                      <Music className="w-3.5 h-3.5 animate-pulse" />
+                      <span>
+                        Caller Tune: {outgoingCallerTune.fileName || 'Custom audio'} · Stops on answer
+                      </span>
+                    </p>
+                  )}
+
+                {activeCall.status === 'ringing' &&
+                  activeCall.callerId === myUid &&
+                  ringtoneAutoplayBlocked && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        unlockRingtoneAudio();
+                      }}
+                      className="mt-1 px-4 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 shadow-lg cursor-pointer"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>Tap to hear Caller Tune</span>
+                    </button>
+                  )}
               </div>
 
               {/* Clean Group Participant Row */}
@@ -1269,7 +1513,7 @@ export const CallOverlay: React.FC = () => {
               : undefined
           }
           className={`fixed z-20 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#131F26] border border-white/25 shadow-[0_14px_40px_rgba(0,0,0,0.65)] touch-none select-none group ${
-            pipCoords ? '' : 'right-3.5 sm:right-5 bottom-28 sm:bottom-32'
+            pipCoords ? '' : 'right-3.5 sm:right-5 bottom-36 sm:bottom-40'
           } ${isDraggingPip ? 'cursor-grabbing scale-[1.03]' : 'cursor-grab transition-transform duration-150'}`}
           title="Drag anywhere · Tap to switch view"
         >
@@ -1496,25 +1740,43 @@ export const CallOverlay: React.FC = () => {
         )}
       </div>
 
-      {/* Floating Live Reactions */}
+      {/* Floating Live Reactions (Animated Fountain + Streak Combo) */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden z-30">
         {floatingReactions.map((r) => (
           <div
             key={r.id}
-            style={{ left: `${r.xPercent}%`, bottom: '20%' }}
-            className="absolute flex flex-col items-center animate-in slide-in-from-bottom-6 fade-in duration-300"
+            style={{ left: `${r.xPercent}%`, bottom: '22%' }}
+            className="absolute flex flex-col items-center animate-call-emoji-float"
           >
-            <span className="text-4xl sm:text-5xl drop-shadow-xl">{r.emoji}</span>
-            <span className="mt-1 text-[11px] font-semibold text-white drop-shadow">
+            <span className="text-4xl sm:text-5xl drop-shadow-[0_8px_18px_rgba(0,0,0,0.65)]">
+              {r.emoji}
+            </span>
+            <span className="mt-1 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-xs text-[10px] font-bold text-white drop-shadow">
               {r.senderName.split(' ')[0]}
             </span>
           </div>
         ))}
+
+        {burstParticles.map((p) => (
+          <div
+            key={p.id}
+            style={{ left: `${p.xPercent}%`, bottom: '18%' }}
+            className="absolute animate-call-emoji-float opacity-85"
+          >
+            <span className="text-2xl sm:text-3xl drop-shadow-lg">{p.emoji}</span>
+          </div>
+        ))}
+
+        {reactionStreak && reactionStreak.count > 1 && (
+          <div className="fixed bottom-38 left-1/2 -translate-x-1/2 px-3.5 py-1 rounded-full bg-gradient-to-r from-amber-500 to-rose-500 text-white text-xs font-black tracking-wide shadow-xl animate-bounce">
+            {reactionStreak.emoji} ×{reactionStreak.count} COMBO!
+          </div>
+        )}
       </div>
 
       {/* Live Captions Card */}
       {(captionsEnabled || activeCaption) && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 w-[92%] max-w-lg z-30 pointer-events-none">
+        <div className="fixed bottom-36 left-1/2 -translate-x-1/2 w-[92%] max-w-lg z-30 pointer-events-none">
           <div className="px-4 py-2.5 rounded-2xl bg-black/75 backdrop-blur-xl border border-white/15 text-center space-y-1 shadow-xl">
             {activeCaption ? (
               <>
@@ -1537,28 +1799,47 @@ export const CallOverlay: React.FC = () => {
       )}
 
       {/* ============================================================ */}
-      {/* FLOATING MORE DRAWER + WHATSAPP BOTTOM CONTROL DOCK */}
+      {/* FLOATING 1-TAP REACTIONS + MORE DRAWER + BOTTOM CONTROL DOCK */}
       {/* ============================================================ */}
       <div
-        className={`fixed bottom-0 inset-x-0 z-20 px-3 sm:px-4 pb-5 pt-4 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex flex-col items-center gap-2.5 transition-opacity duration-200 ${
+        className={`fixed bottom-0 inset-x-0 z-20 px-3 sm:px-4 pb-5 pt-4 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex flex-col items-center gap-2 transition-opacity duration-200 ${
           hudHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
       >
+        {/* Expandable Funny & Lovely Emoji Grid */}
         {(showMoreTray || showSoundboard || showFiltersPanel) && (
           <div className="w-full max-w-md space-y-2">
             {showSoundboard && (
-              <div className="p-2 rounded-2xl bg-[#1F2C34]/95 backdrop-blur-xl border border-white/15 flex items-center justify-around gap-1 shadow-2xl animate-in slide-in-from-bottom-2">
-                {SOUNDBOARD_ITEMS.map((item) => (
+              <div className="p-2.5 rounded-2xl bg-[#1F2C34]/95 backdrop-blur-xl border border-white/15 shadow-2xl animate-in slide-in-from-bottom-2 space-y-2">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-bold text-slate-300">
+                    Tap fast for combos & chimes
+                  </span>
                   <button
-                    key={item.emoji}
                     type="button"
-                    onClick={() => sendReaction(item.emoji, item.label)}
-                    className="flex flex-col items-center px-2.5 py-1.5 rounded-xl hover:bg-white/10 active:scale-110 transition-all cursor-pointer"
+                    onClick={() => setShowSoundboard(false)}
+                    className="p-1 rounded-full text-slate-400 hover:text-white cursor-pointer"
+                    aria-label="Close emoji drawer"
                   >
-                    <span className="text-2xl">{item.emoji}</span>
-                    <span className="text-[10px] font-medium text-slate-300">{item.label}</span>
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                ))}
+                </div>
+                <div className="grid grid-cols-7 gap-1">
+                  {ALL_REACTIONS.map((item) => (
+                    <button
+                      key={item.emoji}
+                      type="button"
+                      onClick={() => triggerFastReaction(item.emoji, item.label)}
+                      className="flex flex-col items-center py-1.5 rounded-xl hover:bg-white/10 active:scale-125 transition-transform cursor-pointer"
+                      title={item.label}
+                    >
+                      <span className="text-2xl leading-none">{item.emoji}</span>
+                      <span className="text-[9px] font-medium text-slate-300 mt-1 truncate max-w-full">
+                        {item.label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -1754,6 +2035,38 @@ export const CallOverlay: React.FC = () => {
             )}
           </div>
         )}
+
+        {/* Always-Ready Super-Fast 1-Tap Emoji Reaction Strip */}
+        <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1F2C34]/85 backdrop-blur-xl border border-white/12 shadow-lg max-w-full overflow-x-auto no-scrollbar">
+          {QUICK_REACTIONS.map((item) => (
+            <button
+              key={item.emoji}
+              type="button"
+              onClick={() => triggerFastReaction(item.emoji, item.label)}
+              className="w-9 h-9 rounded-full hover:bg-white/15 active:scale-125 transition-transform flex items-center justify-center text-xl cursor-pointer shrink-0"
+              title={`Send ${item.label}`}
+              aria-label={`Send ${item.label} reaction`}
+            >
+              {item.emoji}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              setShowSoundboard((v) => !v);
+              setShowFiltersPanel(false);
+            }}
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+              showSoundboard
+                ? 'bg-emerald-500 text-slate-950'
+                : 'bg-white/10 hover:bg-white/20 text-white'
+            }`}
+            title="More funny & lovely emojis"
+            aria-label="More reactions"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
 
         {/* Minimal WhatsApp-Inspired Floating Control Pill */}
         <div className="inline-flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 rounded-full bg-[#1F2C34]/90 backdrop-blur-2xl border border-white/12 shadow-2xl max-w-full">

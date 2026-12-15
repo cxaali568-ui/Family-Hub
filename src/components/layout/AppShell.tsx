@@ -4,7 +4,7 @@ import { useFamily } from '../../context/FamilyContext';
 import { usePersonal } from '../../context/PersonalContext';
 import { useNotifications } from '../../context/NotificationContext';
 import { useLanguage } from '../../context/LanguageContext';
-import { useBackButtonClose, useClickOutside } from '../../hooks/useOverlayDismiss';
+import { useBackButtonClose } from '../../hooks/useOverlayDismiss';
 import { Avatar } from '../ui/Avatar';
 import { NotificationDrawer } from '../notifications/NotificationDrawer';
 import { OfflineBanner } from '../ui/OfflineBanner';
@@ -26,14 +26,9 @@ import {
   Settings,
   Menu,
   X,
-  ChevronDown,
-  Plus,
-  Home,
-  LogOut,
   Check,
   Sparkles,
   Share2,
-  ShieldCheck,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
@@ -65,28 +60,14 @@ const SWIPEABLE_ROUTES: FamilyNavRoute[] = [
 
 export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }) => {
   const { user, logout } = useAuth();
-  const {
-    currentFamily,
-    userFamilies,
-    switchFamily,
-    currentRoute,
-    setCurrentRoute,
-    urgentItems,
-    familyPermissions,
-    mobileMenuOpen,
-    setMobileMenuOpen,
-    sidebarCollapsed,
-    setSidebarCollapsed,
-  } = useFamily();
+  const { currentFamily, currentRoute, setCurrentRoute, urgentItems, mobileMenuOpen, setMobileMenuOpen, sidebarCollapsed, setSidebarCollapsed } =
+    useFamily();
   const { unreadCount, setIsOpen: setNotificationOpen } = useNotifications();
   const { t } = useLanguage();
 
-  const [familyDropdownOpen, setFamilyDropdownOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [copiedQuickShare, setCopiedQuickShare] = useState(false);
   const [swipeFeedback, setSwipeFeedback] = useState<string | null>(null);
-  const desktopDropdownRef = useRef<HTMLDivElement>(null);
-  const mobileDropdownRef = useRef<HTMLDivElement>(null);
   const mainContainerRef = useRef<HTMLElement>(null);
   const swipeStartRef = useRef<{
     x: number;
@@ -97,17 +78,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
   const swipeFeedbackTimerRef = useRef<any>(null);
 
   useBackButtonClose(
-    mobileMenuOpen && !familyDropdownOpen && !profileModalOpen,
+    mobileMenuOpen && !profileModalOpen,
     () => setMobileMenuOpen(false),
     'mobile-nav'
   );
-  useBackButtonClose(familyDropdownOpen, () => setFamilyDropdownOpen(false), 'family-switcher');
   useBackButtonClose(profileModalOpen, () => setProfileModalOpen(false), 'user-profile');
-  useClickOutside(
-    [desktopDropdownRef, mobileDropdownRef],
-    familyDropdownOpen,
-    () => setFamilyDropdownOpen(false)
-  );
 
   const handleQuickShareApp = async () => {
     const url = typeof window !== 'undefined' ? window.location.origin : 'https://familyhub.app';
@@ -229,7 +204,6 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
       e.touches.length !== 1 ||
       mobileMenuOpen ||
       profileModalOpen ||
-      familyDropdownOpen ||
       document.querySelector('[role="dialog"]')
     ) {
       swipeStartRef.current = null;
@@ -299,7 +273,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
         {!sidebarCollapsed && (
           <aside className="hidden lg:flex flex-col w-60 xl:w-68 bg-white dark:bg-slate-900 border-r border-slate-200/90 dark:border-slate-800/90 shrink-0 z-20 transition-all">
             {/* Single App Identity Header at top of Menu */}
-            <div ref={desktopDropdownRef} className="relative px-3.5 py-3.5 border-b border-slate-100 dark:border-slate-800">
+            <div className="relative px-3.5 py-3.5 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center justify-between gap-1.5">
                 <div className="flex items-center gap-2.5 overflow-hidden">
                   <Avatar
@@ -318,77 +292,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
                   </div>
                 </div>
 
-                <div className="flex items-center gap-0.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setFamilyDropdownOpen(!familyDropdownOpen)}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-                    title="Switch or Join Family Space"
-                    aria-label="Switch Family Space"
-                  >
-                    <ChevronDown className={`w-4 h-4 transition-transform ${familyDropdownOpen ? 'rotate-180' : ''}`} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFamilyDropdownOpen(false);
-                      setSidebarCollapsed(true);
-                    }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-                    title="Move menu to left edge (Distraction-free mode)"
-                    aria-label="Collapse sidebar menu"
-                  >
-                    <PanelLeftClose className="w-4 h-4" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setSidebarCollapsed(true)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                  title="Move menu to left edge (Distraction-free mode)"
+                  aria-label="Collapse sidebar menu"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
               </div>
-
-            {/* Family Switcher Dropdown (Hidden by default so users never click by mistake) */}
-            {familyDropdownOpen && (
-              <div className="absolute top-16 left-3 right-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl p-2 z-30 space-y-1 animate-in fade-in zoom-in-95 duration-150">
-                <p className="text-[10px] font-bold text-slate-400 px-2 py-1 uppercase tracking-wider">
-                  Your Spaces ({userFamilies.length})
-                </p>
-                {userFamilies.map(f => (
-                  <button
-                    key={f.family.id}
-                    onClick={() => {
-                      switchFamily(f.family.id);
-                      setFamilyDropdownOpen(false);
-                    }}
-                    className={`w-full flex items-center justify-between p-2 rounded-xl text-left text-xs transition-colors cursor-pointer ${
-                      f.family.id === currentFamily?.id
-                        ? 'bg-indigo-50 dark:bg-indigo-950/80 font-bold text-indigo-700 dark:text-indigo-300'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 overflow-hidden">
-                      <Avatar src={f.family.photo || f.family.avatar} name={f.family.name || 'Khan House'} size="xs" />
-                      <span className="truncate">{f.family.name || 'Khan House'}</span>
-                    </div>
-                    {f.family.id === currentFamily?.id && <Check className="w-3.5 h-3.5 text-indigo-600" />}
-                  </button>
-                ))}
-
-                <div className="pt-1.5 mt-1.5 border-t border-slate-100 dark:border-slate-700">
-                  <button
-                    onClick={() => {
-                      setFamilyDropdownOpen(false);
-                      if (onOpenOnboarding) {
-                        onOpenOnboarding();
-                      } else {
-                        setCurrentRoute('family');
-                      }
-                    }}
-                    className="w-full flex items-center gap-2 p-2 rounded-xl text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition-colors cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Join or Create Family</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
+            </div>
 
           {/* Navigation List in exact order */}
           <nav className="flex-1 overflow-y-auto px-3 py-2.5 space-y-1 touch-scroll">
@@ -602,7 +516,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
 
           <div className="relative w-4/5 max-w-xs bg-white dark:bg-slate-900 h-full shadow-2xl flex flex-col z-10 animate-in slide-in-from-left duration-200">
             {/* Single App Identity at the very top of Menu */}
-            <div ref={mobileDropdownRef} className="relative p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
+            <div className="relative p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
               <div className="flex items-center gap-3 overflow-hidden">
                 <Avatar
                   src={currentFamily?.photo || currentFamily?.avatar}
@@ -635,83 +549,13 @@ export const AppShell: React.FC<AppShellProps> = ({ children, onOpenOnboarding }
                   </button>
                 )}
                 <button
-                  type="button"
-                  onClick={() => setFamilyDropdownOpen(!familyDropdownOpen)}
-                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  title="Switch or Join Family Space"
-                  aria-label="Switch Family Space"
-                >
-                  <ChevronDown className={`w-4 h-4 transition-transform ${familyDropdownOpen ? 'rotate-180' : ''}`} />
-                </button>
-                <button
-                  onClick={() => {
-                    setFamilyDropdownOpen(false);
-                    setMobileMenuOpen(false);
-                  }}
+                  onClick={() => setMobileMenuOpen(false)}
                   className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                   aria-label="Close menu"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
-
-              {/* Hidden by default; opens only when ChevronDown is tapped */}
-              {familyDropdownOpen && (
-                <div className="absolute top-[70px] left-3 right-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl p-2 z-30 space-y-1 animate-in fade-in zoom-in-95 duration-150">
-                  <p className="text-[10px] font-bold text-slate-400 px-2 py-1 uppercase tracking-wider">
-                    Your Spaces ({userFamilies.length})
-                  </p>
-                  <div className="max-h-40 overflow-y-auto space-y-1">
-                    {userFamilies.map((f) => {
-                      const isSelected = f.family.id === currentFamily?.id;
-                      return (
-                        <button
-                          key={f.family.id}
-                          type="button"
-                          onClick={() => {
-                            switchFamily(f.family.id);
-                            setFamilyDropdownOpen(false);
-                            setMobileMenuOpen(false);
-                          }}
-                          className={`w-full flex items-center justify-between p-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                            isSelected
-                              ? 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300'
-                              : 'hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 truncate">
-                            <Avatar
-                              src={f.family.photo || f.family.avatar}
-                              name={f.family.name}
-                              size="xs"
-                            />
-                            <span className="truncate">{f.family.name}</span>
-                          </div>
-                          {isSelected && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="pt-1.5 mt-1 border-t border-slate-100 dark:border-slate-700">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFamilyDropdownOpen(false);
-                        setMobileMenuOpen(false);
-                        if (onOpenOnboarding) {
-                          onOpenOnboarding();
-                        } else {
-                          setCurrentRoute('family');
-                        }
-                      }}
-                      className="w-full flex items-center gap-2 p-2 rounded-xl text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition-colors cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Join or Create Family</span>
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
 
             {/* Navigation List */}

@@ -8,6 +8,7 @@ import {
   onSnapshot,
   query,
   where,
+  limit,
   arrayUnion,
   arrayRemove,
 } from 'firebase/firestore';
@@ -120,11 +121,26 @@ function getAudioCtx(): AudioContext | null {
   }
 }
 
+export function unlockCallAudioContext(): void {
+  const ctx = getAudioCtx();
+  if (!ctx) return;
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+    const buf = ctx.createBuffer(1, 1, 22050);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
+  } catch {}
+}
+
 export function playToneNote(
   freq: number,
   durationSec: number,
   delaySec = 0,
-  gainVal = 0.05,
+  gainVal = 0.08,
   type: OscillatorType = 'sine'
 ) {
   const ctx = getAudioCtx();
@@ -136,7 +152,7 @@ export function playToneNote(
     osc.type = type;
     osc.frequency.setValueAtTime(freq, start);
 
-    const attack = Math.min(0.035, durationSec * 0.25);
+    const attack = Math.min(0.03, durationSec * 0.22);
     gain.gain.setValueAtTime(0.0001, start);
     gain.gain.linearRampToValueAtTime(gainVal, start + attack);
     gain.gain.exponentialRampToValueAtTime(0.0001, start + durationSec);
@@ -151,54 +167,76 @@ export function playToneNote(
 export function playRingtonePulse(isIncoming: boolean) {
   if (isIncoming) {
     // Soft, warm modern marimba-style harmonic arpeggio (C5 - E5 - G5 - B5)
-    playToneNote(523.25, 0.42, 0.0, 0.055, 'sine');
-    playToneNote(1046.5, 0.28, 0.0, 0.015, 'sine');
-    playToneNote(659.25, 0.42, 0.14, 0.055, 'sine');
-    playToneNote(783.99, 0.46, 0.28, 0.06, 'sine');
-    playToneNote(987.77, 0.65, 0.42, 0.05, 'sine');
+    playToneNote(523.25, 0.42, 0.0, 0.11, 'sine');
+    playToneNote(1046.5, 0.28, 0.0, 0.035, 'sine');
+    playToneNote(659.25, 0.42, 0.14, 0.11, 'sine');
+    playToneNote(783.99, 0.46, 0.28, 0.12, 'sine');
+    playToneNote(987.77, 0.65, 0.42, 0.1, 'sine');
   } else {
-    // Gentle low-volume outgoing ringback tone
-    playToneNote(440, 0.55, 0, 0.026, 'sine');
-    playToneNote(480, 0.55, 0.02, 0.02, 'sine');
+    // Gentle outgoing ringback tone
+    playToneNote(440, 0.55, 0, 0.055, 'sine');
+    playToneNote(480, 0.55, 0.02, 0.045, 'sine');
   }
 }
 
 export function playCallConnectedChime() {
-  playToneNote(523.25, 0.16, 0, 0.05, 'sine');
-  playToneNote(659.25, 0.2, 0.08, 0.05, 'sine');
-  playToneNote(783.99, 0.26, 0.16, 0.055, 'sine');
+  playToneNote(523.25, 0.16, 0, 0.08, 'sine');
+  playToneNote(659.25, 0.2, 0.08, 0.08, 'sine');
+  playToneNote(783.99, 0.26, 0.16, 0.09, 'sine');
 }
 
 export function playCallEndedChime() {
-  playToneNote(493.88, 0.16, 0, 0.045, 'sine');
-  playToneNote(392.0, 0.26, 0.11, 0.045, 'sine');
+  playToneNote(493.88, 0.16, 0, 0.075, 'sine');
+  playToneNote(392.0, 0.26, 0.11, 0.075, 'sine');
 }
 
 export function playSoundboardChime(emoji: string) {
   switch (emoji) {
     case '❤️':
-      playToneNote(659.25, 0.18, 0, 0.07, 'sine');
-      playToneNote(880.0, 0.24, 0.1, 0.07, 'sine');
+    case '🥰':
+    case '😘':
+    case '🫶':
+      playToneNote(659.25, 0.18, 0, 0.075, 'sine');
+      playToneNote(880.0, 0.22, 0.09, 0.08, 'sine');
+      playToneNote(1174.66, 0.28, 0.18, 0.065, 'sine');
       break;
     case '😂':
-      playToneNote(523.25, 0.1, 0, 0.06, 'triangle');
-      playToneNote(659.25, 0.1, 0.08, 0.06, 'triangle');
-      playToneNote(783.99, 0.12, 0.16, 0.07, 'triangle');
+    case '🤣':
+      playToneNote(523.25, 0.09, 0, 0.07, 'triangle');
+      playToneNote(659.25, 0.09, 0.07, 0.075, 'triangle');
+      playToneNote(783.99, 0.09, 0.14, 0.075, 'triangle');
+      playToneNote(1046.5, 0.14, 0.21, 0.08, 'triangle');
       break;
     case '👏':
-      playToneNote(440, 0.08, 0, 0.06, 'square');
-      playToneNote(554.37, 0.08, 0.09, 0.06, 'square');
-      playToneNote(659.25, 0.12, 0.18, 0.06, 'triangle');
+      playToneNote(440, 0.07, 0, 0.06, 'triangle');
+      playToneNote(554.37, 0.07, 0.08, 0.065, 'triangle');
+      playToneNote(659.25, 0.11, 0.16, 0.075, 'triangle');
       break;
     case '🎉':
     case '🥳':
-      playToneNote(523.25, 0.12, 0, 0.07, 'triangle');
-      playToneNote(659.25, 0.12, 0.08, 0.07, 'triangle');
-      playToneNote(783.99, 0.12, 0.16, 0.07, 'triangle');
-      playToneNote(1046.5, 0.26, 0.24, 0.08, 'triangle');
+    case '🤩':
+      playToneNote(523.25, 0.12, 0, 0.075, 'triangle');
+      playToneNote(659.25, 0.12, 0.08, 0.075, 'triangle');
+      playToneNote(783.99, 0.12, 0.16, 0.075, 'triangle');
+      playToneNote(1046.5, 0.26, 0.24, 0.09, 'triangle');
+      break;
+    case '🔥':
+    case '🤯':
+      playToneNote(587.33, 0.11, 0, 0.075, 'triangle');
+      playToneNote(880.0, 0.15, 0.07, 0.085, 'sine');
+      playToneNote(1174.66, 0.22, 0.14, 0.075, 'sine');
+      break;
+    case '😭':
+      playToneNote(587.33, 0.14, 0, 0.065, 'sine');
+      playToneNote(493.88, 0.16, 0.11, 0.06, 'sine');
+      playToneNote(392.0, 0.22, 0.22, 0.055, 'sine');
+      break;
+    case '🫂':
+      playToneNote(440.0, 0.18, 0, 0.065, 'sine');
+      playToneNote(659.25, 0.24, 0.1, 0.07, 'sine');
       break;
     default:
-      playToneNote(740, 0.16, 0, 0.06, 'sine');
+      playToneNote(740, 0.16, 0, 0.065, 'sine');
       break;
   }
 }
@@ -653,5 +691,64 @@ export const callService = {
         if (onError) onError(err);
       }
     );
+  },
+
+  subscribeRecentCalls(
+    _userId: string,
+    onCalls: (calls: CallSession[]) => void
+  ): () => void {
+    const uid = auth.currentUser?.uid || _userId;
+    if (!uid) {
+      onCalls([]);
+      return () => {};
+    }
+
+    let outgoingList: CallSession[] = [];
+    let incomingList: CallSession[] = [];
+
+    const mergeAndEmit = () => {
+      const byId = new Map<string, CallSession>();
+      [...outgoingList, ...incomingList].forEach((c) => {
+        if (c?.id) byId.set(c.id, c);
+      });
+      const sorted = Array.from(byId.values())
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 40);
+      onCalls(sorted);
+    };
+
+    const qOutgoing = query(
+      collection(db, 'calls'),
+      where('callerId', '==', uid),
+      limit(30)
+    );
+    const qIncoming = query(
+      collection(db, 'calls'),
+      where('calleeIds', 'array-contains', uid),
+      limit(30)
+    );
+
+    const unsubOut = onSnapshot(
+      qOutgoing,
+      (snap) => {
+        outgoingList = snap.docs.map((d) => d.data() as CallSession);
+        mergeAndEmit();
+      },
+      () => {}
+    );
+
+    const unsubIn = onSnapshot(
+      qIncoming,
+      (snap) => {
+        incomingList = snap.docs.map((d) => d.data() as CallSession);
+        mergeAndEmit();
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubOut();
+      unsubIn();
+    };
   },
 };
