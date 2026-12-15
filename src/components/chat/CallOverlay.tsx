@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import { useCall } from '../../context/CallContext';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -7,6 +7,11 @@ import { useBackButtonClose } from '../../hooks/useOverlayDismiss';
 import { auth, db } from '../../lib/firebase';
 import { resolveUploadedPhotoUrl } from '../../services/callService';
 import { ringtoneService } from '../../services/ringtoneService';
+import {
+  CALL_BACKGROUND_PRESETS,
+  callBackgroundService,
+  CallBackgroundPreference,
+} from '../../services/callBackgroundService';
 import { familyService } from '../../services/familyService';
 import { personalChatService } from '../../services/personalChatService';
 import { Avatar } from '../ui/Avatar';
@@ -43,8 +48,10 @@ import {
   ArrowLeftRight,
   ChevronDown,
   Music,
-  Plus,
   VolumeX,
+  Image as ImageIcon,
+  Film,
+  RotateCcw,
 } from 'lucide-react';
 
 type VideoFilterId = 'normal' | 'warm' | 'cool' | 'vintage' | 'neon';
@@ -290,9 +297,27 @@ export const CallOverlay: React.FC = () => {
   const [showMoreTray, setShowMoreTray] = useState(false);
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
   const [showSoundboard, setShowSoundboard] = useState(false);
+  const [showBackgroundPanel, setShowBackgroundPanel] = useState(false);
   const [showParticipantsSheet, setShowParticipantsSheet] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [audioUnlockCount, setAudioUnlockCount] = useState(0);
+
+  // User-controlled Call Background (Custom Photo, Silent Video Clip, or Preset)
+  const [bgPref, setBgPref] = useState<CallBackgroundPreference>(() =>
+    callBackgroundService.getPreference(myUid)
+  );
+  const [bgMedia, setBgMedia] = useState<{
+    url: string;
+    mediaType: 'image' | 'video';
+    fileName: string;
+  } | null>(null);
+  const [bgUploading, setBgUploading] = useState(false);
+  const bgPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const bgVideoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Live Online / Offline Presence Map for call participants
+  const [peerUpdatedAtMap, setPeerUpdatedAtMap] = useState<Record<string, number>>({});
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
 
   // Fast game-like reaction streak & sparkle particles
   const [reactionStreak, setReactionStreak] = useState<{ emoji: string; count: number } | null>(null);
@@ -327,6 +352,29 @@ export const CallOverlay: React.FC = () => {
     moved: false,
   });
 
+  // Draggable Minimized Call Dock (1-click switch between Compact Icon Pill & Mini Video Card)
+  const [minimizedStyle, setMinimizedStyle] = useState<'icon' | 'mini-video'>('icon');
+  const [minCoords, setMinCoords] = useState<{ x: number; y: number } | null>(null);
+  const [isDraggingMin, setIsDraggingMin] = useState(false);
+  const minCardRef = useRef<HTMLDivElement | null>(null);
+  const minDragStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    pointerId: -1,
+    startClientX: 0,
+    startClientY: 0,
+    originX: 0,
+    originY: 0,
+    moved: false,
+  });
+
   // Invite & Participants lookup state (never calls useFamily() because CallOverlay renders above FamilyProvider)
   const [familyContacts, setFamilyContacts] = useState<InvitableContact[]>([]);
   const [chatContacts, setChatContacts] = useState<InvitableContact[]>([]);
@@ -334,6 +382,168 @@ export const CallOverlay: React.FC = () => {
   const [directoryResults, setDirectoryResults] = useState<InvitableContact[]>([]);
   const [isSearchingDirectory, setIsSearchingDirectory] = useState(false);
   const [invitingUid, setInvitingUid] = useState<string | null>(null);
+
+  // Clamp draggable PiP coordinates cleanly when viewport rotates or resizes
+  const clampPipCoords = useCallback((x: number, y: number) => {
+    if (typeof window === 'undefined') return { x, y };
+    const cardW = pipCardRef.current?.offsetWidth || (window.innerWidth < 640 ? 112 : 144);
+    const cardH = pipCardRef.current?.offsetHeight || (window.innerWidth < 640 ? 154 : 196);
+    const minX = 12;
+    const maxX = Math.max(minX, window.innerWidth - cardW - 12);
+    const minY = 64;
+    const maxY = Math.max(minY, window.innerHeight - cardH - 96);
+    return {
+      x: Math.min(Math.max(x, minX), maxX),
+      y: Math.min(Math.max(y, minY), maxY),
+    };
+  }, []);
+
+  // Clamp draggable minimized call widget cleanly within viewport
+  const clampMinCoords = useCallback((x: number, y: number) => {
+    if (typeof window === 'undefined') return { x, y };
+    const cardW = minCardRef.current?.offsetWidth || 240;
+    const cardH = minCardRef.current?.offsetHeight || 64;
+    const minX = 10;
+    const maxX = Math.max(minX, window.innerWidth - cardW - 10);
+    const minY = 10;
+    const maxY = Math.max(minY, window.innerHeight - cardH - 10);
+    return {
+      x: Math.min(Math.max(x, minX), maxX),
+      y: Math.min(Math.max(y, minY), maxY),
+    };
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      setPipCoords((prev) => (prev ? clampPipCoords(prev.x, prev.y) : null));
+      setMinCoords((prev) => (prev ? clampMinCoords(prev.x, prev.y) : null));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [clampPipCoords, clampMinCoords]);
+
+  // Re-clamp minimized widget if toggled between icon pill and mini-video card
+  useEffect(() => {
+    if (!isMinimized) return;
+    const id = requestAnimationFrame(() => {
+      setMinCoords((prev) => (prev ? clampMinCoords(prev.x, prev.y) : null));
+    });
+    return () => cancelAnimationFrame(id);
+  }, [minimizedStyle, isMinimized, clampMinCoords]);
+
+  // Subscribe to user's call background preferences & load custom image/muted-video blob URL
+  useEffect(() => {
+    setBgPref(callBackgroundService.getPreference(myUid));
+    return callBackgroundService.subscribe(() => {
+      setBgPref(callBackgroundService.getPreference(myUid));
+    });
+  }, [myUid]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let activeUrl: string | null = null;
+
+    if (bgPref.mode !== 'custom') {
+      setBgMedia(null);
+      return;
+    }
+
+    callBackgroundService.getBackgroundMediaUrl(myUid).then((res) => {
+      if (cancelled) {
+        if (res?.url) URL.revokeObjectURL(res.url);
+        return;
+      }
+      activeUrl = res?.url || null;
+      setBgMedia(res);
+    });
+
+    return () => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    };
+  }, [myUid, bgPref.mode, bgPref.updatedAt]);
+
+  // Real-time online/offline presence subscriptions for watched call peers
+  const watchedPeerIds = useMemo(() => {
+    const set = new Set<string>();
+    if (incomingCall?.callerId && incomingCall.callerId !== myUid) {
+      set.add(incomingCall.callerId);
+    }
+    if (activeCall) {
+      if (activeCall.callerId && activeCall.callerId !== myUid) set.add(activeCall.callerId);
+      (activeCall.calleeIds || []).forEach((id) => {
+        if (id && id !== myUid) set.add(id);
+      });
+      Object.keys(activeCall.participantDetails || {}).forEach((id) => {
+        if (id && id !== myUid) set.add(id);
+      });
+    }
+    return Array.from(set).slice(0, 12).sort();
+  }, [incomingCall?.callerId, activeCall, myUid]);
+
+  const watchedPeerKey = watchedPeerIds.join(',');
+
+  useEffect(() => {
+    if (!watchedPeerKey) {
+      setPeerUpdatedAtMap({});
+      return;
+    }
+    const uids = watchedPeerKey.split(',').filter(Boolean);
+    const unsubs = uids.map((uid) =>
+      onSnapshot(
+        doc(db, 'userDirectory', uid),
+        (snap) => {
+          const updatedAtStr = snap.exists() ? (snap.data() as any)?.updatedAt : null;
+          const parsed = updatedAtStr ? Date.parse(updatedAtStr) : 0;
+          setPeerUpdatedAtMap((prev) => ({
+            ...prev,
+            [uid]: Number.isFinite(parsed) ? parsed : 0,
+          }));
+        },
+        () => {}
+      )
+    );
+    const tick = setInterval(() => setPresenceNowMs(Date.now()), 15000);
+    setPresenceNowMs(Date.now());
+    return () => {
+      clearInterval(tick);
+      unsubs.forEach((fn) => fn());
+    };
+  }, [watchedPeerKey]);
+
+  const getPeerPresence = useCallback(
+    (uid?: string): 'online' | 'offline' | undefined => {
+      if (!uid) return undefined;
+      if (uid === myUid) return 'online';
+      if (remoteStreams[uid]) return 'online';
+      if (activeCall?.activeParticipantIds?.includes(uid)) return 'online';
+      const ts = peerUpdatedAtMap[uid];
+      if (ts && presenceNowMs - ts < 75000) return 'online';
+      return 'offline';
+    },
+    [myUid, remoteStreams, activeCall?.activeParticipantIds, peerUpdatedAtMap, presenceNowMs]
+  );
+
+  // Auto-close emoji reaction tray after 5.5s idle so it never distracts the user
+  useEffect(() => {
+    if (!showSoundboard) return;
+    const timer = setTimeout(() => {
+      setShowSoundboard(false);
+    }, 5500);
+    return () => clearTimeout(timer);
+  }, [showSoundboard]);
+
+  const enterMinimizedMode = useCallback(() => {
+    const hasLocalVid = Boolean(
+      (localStream && localStream.getVideoTracks().length > 0 && !isVideoOff) ||
+        (isScreenSharing && screenStream)
+    );
+    const hasRemoteVid = Object.values(remoteStreams).some((st) =>
+      st.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
+    );
+    setMinimizedStyle(hasRemoteVid || hasLocalVid ? 'mini-video' : 'icon');
+    setIsMinimized(true);
+  }, [localStream, isVideoOff, isScreenSharing, screenStream, remoteStreams, setIsMinimized]);
 
   useBackButtonClose(
     Boolean(showParticipantsSheet),
@@ -349,7 +559,7 @@ export const CallOverlay: React.FC = () => {
 
   useBackButtonClose(
     Boolean(activeCall && !isMinimized && !showParticipantsSheet && !expandedTarget),
-    () => setIsMinimized(true),
+    enterMinimizedMode,
     'active-call'
   );
 
@@ -370,39 +580,18 @@ export const CallOverlay: React.FC = () => {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Clamp draggable PiP coordinates cleanly when viewport rotates or resizes
-  const clampPipCoords = useCallback((x: number, y: number) => {
-    if (typeof window === 'undefined') return { x, y };
-    const cardW = pipCardRef.current?.offsetWidth || (window.innerWidth < 640 ? 112 : 144);
-    const cardH = pipCardRef.current?.offsetHeight || (window.innerWidth < 640 ? 154 : 196);
-    const minX = 12;
-    const maxX = Math.max(minX, window.innerWidth - cardW - 12);
-    const minY = 74;
-    const maxY = Math.max(minY, window.innerHeight - cardH - 108);
-    return {
-      x: Math.min(Math.max(x, minX), maxX),
-      y: Math.min(Math.max(y, minY), maxY),
-    };
-  }, []);
-
-  useEffect(() => {
-    const onResize = () => {
-      setPipCoords((prev) => (prev ? clampPipCoords(prev.x, prev.y) : null));
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [clampPipCoords]);
-
   // Reset transient overlay UI state when switching or ending calls
   useEffect(() => {
     setExpandedTarget(null);
     setSwappedView(false);
     setPipCoords(null);
+    setMinCoords(null);
     setHudHidden(false);
     setShowParticipantsSheet(false);
     setShowMoreTray(false);
     setShowFiltersPanel(false);
     setShowSoundboard(false);
+    setShowBackgroundPanel(false);
     setInviteSearch('');
     setDirectoryResults([]);
   }, [activeCall?.id]);
@@ -494,6 +683,8 @@ export const CallOverlay: React.FC = () => {
       }, 2200);
 
       void sendReaction(emoji, label);
+      // Auto-close emoji picker after picking (2-click flow: open -> pick -> auto-off)
+      setShowSoundboard(false);
     },
     [activeCall, sendReaction]
   );
@@ -758,6 +949,117 @@ export const CallOverlay: React.FC = () => {
     }
   };
 
+  const handleUploadCustomBackground = async (file: File | undefined) => {
+    if (!file) return;
+    setBgUploading(true);
+    try {
+      await callBackgroundService.saveCustomBackground(myUid, file);
+      showSuccess(
+        file.type.startsWith('video/')
+          ? 'Muted video background saved'
+          : 'Call background photo updated'
+      );
+      setShowBackgroundPanel(false);
+    } catch (err: any) {
+      showError(err?.message || 'Could not save call background');
+    } finally {
+      setBgUploading(false);
+    }
+  };
+
+  // Drag handlers for Minimized Call Floating Dock / Mini-Video (mouse + touch)
+  const handleMinPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    const card = minCardRef.current;
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    minDragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      moved: false,
+    };
+    try {
+      card.setPointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const handleMinPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const st = minDragStateRef.current;
+    if (!st.active || st.pointerId !== e.pointerId) return;
+    const dx = e.clientX - st.startClientX;
+    const dy = e.clientY - st.startClientY;
+    if (!st.moved && Math.hypot(dx, dy) >= 6) {
+      st.moved = true;
+      setIsDraggingMin(true);
+    }
+    if (st.moved) {
+      setMinCoords(clampMinCoords(st.originX + dx, st.originY + dy));
+    }
+  };
+
+  const handleMinPointerEnd = (
+    e: React.PointerEvent<HTMLDivElement>,
+    onTapAction?: () => void
+  ) => {
+    const st = minDragStateRef.current;
+    if (!st.active || st.pointerId !== e.pointerId) return;
+    const wasMoved = st.moved;
+    st.active = false;
+    st.moved = false;
+    setIsDraggingMin(false);
+    try {
+      minCardRef.current?.releasePointerCapture(e.pointerId);
+    } catch {}
+    if (!wasMoved && onTapAction) {
+      onTapAction();
+    }
+  };
+
+  const activePresetObj =
+    CALL_BACKGROUND_PRESETS.find((p) => p.id === bgPref.presetId) ||
+    CALL_BACKGROUND_PRESETS[0];
+
+  const renderUserCallBackdrop = (fallbackPhoto?: string) => (
+    <div className={`pointer-events-none absolute inset-0 overflow-hidden ${activePresetObj.canvasClass}`}>
+      {bgPref.mode === 'custom' && bgMedia ? (
+        bgMedia.mediaType === 'video' ? (
+          <video
+            key={bgMedia.url}
+            src={bgMedia.url}
+            autoPlay
+            loop
+            muted
+            playsInline
+            onLoadedMetadata={(e) => {
+              e.currentTarget.muted = true;
+              e.currentTarget.volume = 0;
+            }}
+            className="w-full h-full object-cover opacity-55"
+          />
+        ) : (
+          <img
+            src={bgMedia.url}
+            alt=""
+            className="w-full h-full object-cover opacity-55"
+          />
+        )
+      ) : bgPref.mode === 'preset' ? null : fallbackPhoto ? (
+        <img
+          src={fallbackPhoto}
+          alt=""
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-cover opacity-25 blur-3xl scale-125"
+        />
+      ) : null}
+      <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/25 to-black/80" />
+    </div>
+  );
+
   // ============================================================
   // 1. Incoming Ringing Screen (Warm, Modern WhatsApp Style)
   // ============================================================
@@ -774,12 +1076,13 @@ export const CallOverlay: React.FC = () => {
       ...(incomingCall.calleeIds || []),
     ]).size;
     const groupParticipants = Object.values(incomingCall.participantDetails || {});
+    const incomingCallerStatus = getPeerPresence(incomingCall.callerId);
 
     return (
       <div className="fixed inset-0 z-[80] bg-[#0B141A] text-white flex flex-col justify-between overflow-hidden select-none animate-in fade-in duration-200">
-        {/* Soft Atmospheric Caller Photo or Custom Video Ringtone Backdrop */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          {incomingVideoClipUrl ? (
+        {/* Call Backdrop: Custom Video Ringtone -> User Call Background -> Soft Caller Blur */}
+        {incomingVideoClipUrl ? (
+          <div className="pointer-events-none absolute inset-0 overflow-hidden">
             <video
               src={incomingVideoClipUrl}
               autoPlay
@@ -788,17 +1091,11 @@ export const CallOverlay: React.FC = () => {
               playsInline
               className="w-full h-full object-cover opacity-45 scale-105"
             />
-          ) : incomingPhoto ? (
-            <img
-              src={incomingPhoto}
-              alt=""
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover opacity-30 blur-3xl scale-125"
-            />
-          ) : null}
-          <div className="absolute -top-24 left-1/2 -translate-x-1/2 w-[500px] h-[500px] rounded-full bg-emerald-500/15 blur-[130px]" />
-          <div className="absolute inset-0 bg-gradient-to-b from-[#0B141A]/75 via-[#0B141A]/45 to-[#0B141A]/95" />
-        </div>
+            <div className="absolute inset-0 bg-gradient-to-b from-[#0B141A]/75 via-[#0B141A]/45 to-[#0B141A]/95" />
+          </div>
+        ) : (
+          renderUserCallBackdrop(incomingPhoto)
+        )}
 
         {/* Clean Top Call Label */}
         <div className="relative z-10 pt-10 sm:pt-14 px-6 flex flex-col items-center gap-2 text-center">
@@ -837,37 +1134,43 @@ export const CallOverlay: React.FC = () => {
           )}
         </div>
 
-        {/* Centerpiece Caller Portrait & Animated Rings */}
+        {/* Clean Centerpiece Caller Portrait (No extra rings/borders) */}
         <div className="relative z-10 flex flex-col items-center text-center px-6 -mt-4">
-          <div className="relative flex items-center justify-center">
-            <span
-              className="absolute -inset-6 rounded-full border border-emerald-400/25 animate-ping motion-reduce:animate-none"
-              style={{ animationDuration: '2.6s' }}
-            />
-            <span
-              className="absolute -inset-12 rounded-full border border-emerald-400/15 animate-ping motion-reduce:animate-none"
-              style={{ animationDuration: '2.6s', animationDelay: '0.85s' }}
-            />
-            <div className="absolute -inset-4 rounded-full bg-emerald-500/15 blur-xl" />
-            <div className="relative p-1.5 rounded-full bg-gradient-to-b from-white/30 to-white/10 shadow-2xl">
-              <Avatar
-                src={incomingPhoto}
-                name={displayName}
-                size="3xl"
-                className="ring-2 ring-white/25 shadow-2xl"
-              />
-            </div>
-          </div>
+          <Avatar
+            src={incomingPhoto}
+            name={displayName}
+            size="3xl"
+            status={incomingCallerStatus}
+            className="shadow-2xl"
+          />
 
-          <h2 className="mt-8 text-2xl sm:text-3xl font-bold tracking-tight text-white max-w-sm text-balance">
+          <h2 className="mt-6 text-2xl sm:text-3xl font-bold tracking-tight text-white max-w-sm text-balance">
             {displayName}
           </h2>
 
-          <p className="mt-1.5 text-sm text-slate-300 font-medium">
-            {incomingCall.isGroup
-              ? `${incomingCall.callerName} invited you · ${totalInvited} members`
-              : 'Ringing...'}
-          </p>
+          <div className="mt-2 flex items-center justify-center gap-2 text-sm text-slate-300 font-medium">
+            {incomingCallerStatus && (
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                  incomingCallerStatus === 'online'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-white/10 text-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    incomingCallerStatus === 'online' ? 'bg-emerald-400' : 'bg-slate-400'
+                  }`}
+                />
+                {incomingCallerStatus === 'online' ? 'Online' : 'Offline'}
+              </span>
+            )}
+            <span>
+              {incomingCall.isGroup
+                ? `${incomingCall.callerName} invited you · ${totalInvited} members`
+                : 'Ringing...'}
+            </span>
+          </div>
 
           {incomingCall.isGroup && groupParticipants.length > 0 && (
             <div className="mt-5 flex items-center justify-center -space-x-2">
@@ -940,13 +1243,15 @@ export const CallOverlay: React.FC = () => {
 
   const participantList = Object.values(activeCall.participantDetails || {});
   const otherParticipant = participantList.find((p) => p.id !== myUid);
+  const primaryPeerId = otherParticipant?.id || activeCall.calleeIds?.find((id) => id !== myUid);
+  const primaryPeerStatus = !activeCall.isGroup ? getPeerPresence(primaryPeerId) : undefined;
   const callTitle = activeCall.isGroup
     ? activeCall.chatName
     : otherParticipant?.name || activeCall.chatName || 'Family Call';
   const callAvatar = activeCall.isGroup
     ? getAvatarUrl(activeCall.callerId, activeCall.callerAvatar)
     : getAvatarUrl(
-        otherParticipant?.id || activeCall.calleeIds?.[0],
+        primaryPeerId,
         otherParticipant?.avatar || activeCall.callerAvatar
       );
 
@@ -957,83 +1262,6 @@ export const CallOverlay: React.FC = () => {
     ...Object.keys(activeCall.participantDetails || {}),
   ]).size;
 
-  const persistentAudioPlayers = (
-    <>
-      {remoteEntries.map(([peerId, stream]) => (
-        <StreamAudioPlayer
-          key={`audio-${peerId}`}
-          stream={stream}
-          speakerMuted={isSpeakerMuted}
-          outputDeviceId={selectedAudioOutputId}
-          unlockTrigger={audioUnlockCount}
-          onAutoplayBlocked={() => setAudioBlocked(true)}
-          onPlaybackStarted={() => setAudioBlocked(false)}
-        />
-      ))}
-    </>
-  );
-
-  // ============================================================
-  // 2. Minimized Floating Dock
-  // ============================================================
-  if (isMinimized) {
-    return (
-      <>
-        {persistentAudioPlayers}
-        <div className="fixed bottom-4 right-4 z-[80] flex items-center gap-2.5 pl-2.5 pr-2 py-2 rounded-full bg-[#111B21]/95 text-white border border-white/15 shadow-2xl backdrop-blur-xl animate-in slide-in-from-bottom-4 duration-200 max-w-[92vw]">
-          <div
-            onClick={() => setIsMinimized(false)}
-            className="flex items-center gap-2.5 cursor-pointer min-w-0 pr-1"
-            title="Tap to return to call"
-          >
-            <Avatar src={callAvatar} name={callTitle} size="sm" status="online" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold truncate max-w-[120px]">{callTitle}</p>
-              <p className="text-[11px] font-mono text-emerald-300 tabular-nums">
-                {activeCall.status === 'active' ? formatDuration(callDurationSec) : 'Calling...'}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={toggleMute}
-            className={`w-10 h-10 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
-              isMuted ? 'bg-rose-500 text-white' : 'bg-white/10 hover:bg-white/20 text-white'
-            }`}
-            title={isMuted ? 'Unmute' : 'Mute'}
-            aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
-          >
-            {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsMinimized(false)}
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
-            title="Return to Call"
-            aria-label="Return to call"
-          >
-            <Maximize2 className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={hangUp}
-            className="w-10 h-10 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
-            title="End Call"
-            aria-label="End call"
-          >
-            <PhoneOff className="w-4 h-4" />
-          </button>
-        </div>
-      </>
-    );
-  }
-
-  // ============================================================
-  // 3. Active / Outgoing Call Studio (WhatsApp-Style Full-Bleed UI)
-  // ============================================================
   const primaryRemote = remoteEntries[0];
   const isSingleRemote = remoteEntries.length === 1;
   const primaryRemotePeerId = primaryRemote?.[0];
@@ -1066,9 +1294,221 @@ export const CallOverlay: React.FC = () => {
   const selfStream = isScreenSharing && screenStream ? screenStream : localStream;
   const shouldMirrorSelf = mirrorLocal && !isScreenSharing && facingMode === 'user';
 
+  const persistentAudioPlayers = (
+    <>
+      {remoteEntries.map(([peerId, stream]) => (
+        <StreamAudioPlayer
+          key={`audio-${peerId}`}
+          stream={stream}
+          speakerMuted={isSpeakerMuted}
+          outputDeviceId={selectedAudioOutputId}
+          unlockTrigger={audioUnlockCount}
+          onAutoplayBlocked={() => setAudioBlocked(true)}
+          onPlaybackStarted={() => setAudioBlocked(false)}
+        />
+      ))}
+    </>
+  );
+
+  // ============================================================
+  // 2. Draggable Minimized Call Widget (Icon Pill <-> Mini Video)
+  // ============================================================
+  if (isMinimized) {
+    const miniStream = primaryRemoteHasVideo
+      ? primaryRemoteStream
+      : hasSelfPreview
+      ? selfStream
+      : null;
+    const miniMirrored = !primaryRemoteHasVideo && shouldMirrorSelf;
+
+    return (
+      <>
+        {persistentAudioPlayers}
+        <div
+          ref={minCardRef}
+          onPointerDown={handleMinPointerDown}
+          onPointerMove={handleMinPointerMove}
+          onPointerUp={(e) => handleMinPointerEnd(e, () => setIsMinimized(false))}
+          onPointerCancel={(e) => handleMinPointerEnd(e)}
+          style={
+            minCoords
+              ? {
+                  left: 0,
+                  top: 0,
+                  transform: `translate3d(${minCoords.x}px, ${minCoords.y}px, 0)`,
+                }
+              : undefined
+          }
+          className={`fixed z-[80] touch-none select-none ${
+            minCoords ? '' : 'bottom-4 right-4'
+          } ${isDraggingMin ? 'cursor-grabbing scale-[1.02]' : 'cursor-grab'}`}
+        >
+          {minimizedStyle === 'mini-video' ? (
+            <div className="relative w-36 sm:w-44 aspect-[3/4] rounded-2xl overflow-hidden bg-[#111B21] text-white border border-white/20 shadow-[0_18px_45px_rgba(0,0,0,0.7)] flex flex-col justify-between">
+              {/* Background Video or Avatar */}
+              <div
+                className="absolute inset-0 bg-[#0B141A]"
+                title="Drag to move · Tap to open full call"
+              >
+                {miniStream ? (
+                  <StreamVideoPlayer
+                    stream={miniStream}
+                    muted={true}
+                    mirrored={miniMirrored}
+                    className="w-full h-full object-cover pointer-events-none"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 p-2">
+                    <Avatar
+                      src={callAvatar}
+                      name={callTitle}
+                      size="lg"
+                      status={primaryPeerStatus}
+                    />
+                    <span className="text-[11px] font-semibold truncate max-w-full">
+                      {callTitle}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Top Mini Status & Toggle to Compact Icon */}
+              <div className="relative z-10 p-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent flex items-center justify-between gap-1">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-bold truncate leading-tight">{callTitle}</p>
+                  <p className="text-[10px] font-mono text-emerald-300 tabular-nums">
+                    {activeCall.status === 'active'
+                      ? formatDuration(callDurationSec)
+                      : primaryPeerStatus === 'offline'
+                      ? 'Offline'
+                      : 'Calling...'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMinimizedStyle('icon')}
+                  className="w-7 h-7 rounded-full bg-black/55 hover:bg-black/80 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                  title="Switch to compact icon bar"
+                  aria-label="Switch to compact icon bar"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Bottom Mini Controls */}
+              <div className="relative z-10 p-1.5 bg-gradient-to-t from-black/85 via-black/50 to-transparent flex items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                    isMuted ? 'bg-rose-500 text-white' : 'bg-white/15 hover:bg-white/25 text-white'
+                  }`}
+                  title={isMuted ? 'Unmute' : 'Mute'}
+                  aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                >
+                  {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsMinimized(false)}
+                  className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+                  title="Full Screen Call"
+                  aria-label="Expand call"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={hangUp}
+                  className="w-8 h-8 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
+                  title="End Call"
+                  aria-label="End call"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 pl-2.5 pr-2 py-2 rounded-full bg-[#111B21]/95 text-white border border-white/15 shadow-2xl backdrop-blur-xl max-w-[92vw]">
+              <div
+                className="flex items-center gap-2 min-w-0 pr-0.5"
+                title="Drag to move · Tap to return to call"
+              >
+                <Avatar
+                  src={callAvatar}
+                  name={callTitle}
+                  size="sm"
+                  status={primaryPeerStatus || 'online'}
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold truncate max-w-[100px]">{callTitle}</p>
+                  <p className="text-[11px] font-mono text-emerald-300 tabular-nums">
+                    {activeCall.status === 'active'
+                      ? formatDuration(callDurationSec)
+                      : primaryPeerStatus === 'offline'
+                      ? 'Offline'
+                      : 'Calling...'}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setMinimizedStyle('mini-video')}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
+                title="Show mini video window"
+                aria-label="Show mini video window"
+              >
+                <Video className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleMute}
+                className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                  isMuted ? 'bg-rose-500 text-white' : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+                title={isMuted ? 'Unmute' : 'Mute'}
+                aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+              >
+                {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsMinimized(false)}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
+                title="Return to Call"
+                aria-label="Return to call"
+              >
+                <Maximize2 className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={hangUp}
+                className="w-9 h-9 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center cursor-pointer"
+                title="End Call"
+                aria-label="End call"
+              >
+                <PhoneOff className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      </>
+    );
+  }
+
+  // ============================================================
+  // 3. Active / Outgoing Call Studio (WhatsApp-Style Full-Bleed UI)
+  // ============================================================
+
   const statusLine =
     activeCall.status === 'active'
       ? `${formatDuration(callDurationSec)} · ${
+          primaryPeerStatus ? (primaryPeerStatus === 'online' ? 'Online · ' : 'Offline · ') : ''
+        }${
           isSpeakerMuted
             ? 'Private Voice'
             : hasRemoteAudio
@@ -1078,7 +1518,7 @@ export const CallOverlay: React.FC = () => {
             : 'Connecting...'
         }${activeCall.isGroup ? ` · ${activeCall.activeParticipantIds?.length || 1} in call` : ''}`
       : activeCall.status === 'ringing'
-      ? 'Calling...'
+      ? `${primaryPeerStatus === 'online' ? 'Online · Ringing...' : primaryPeerStatus === 'offline' ? 'Offline · Calling...' : 'Calling...'}`
       : 'Connecting...';
 
   const voiceCenterStatus =
@@ -1224,18 +1664,35 @@ export const CallOverlay: React.FC = () => {
           ) : (
             /* Fallback Avatar on Full-Bleed Canvas when Swapped back and Remote Video is Off */
             <div className="relative w-full h-full flex flex-col items-center justify-center">
-              {callAvatar && (
-                <img
+              {renderUserCallBackdrop(callAvatar)}
+              <div className="relative z-10 flex flex-col items-center gap-3.5">
+                <Avatar
                   src={callAvatar}
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  className="pointer-events-none absolute inset-0 w-full h-full object-cover opacity-25 blur-3xl scale-125"
+                  name={callTitle}
+                  size="3xl"
+                  status={primaryPeerStatus}
+                  className="shadow-2xl"
                 />
-              )}
-              <div className="relative z-10 flex flex-col items-center gap-4">
-                <Avatar src={callAvatar} name={callTitle} size="3xl" className="ring-2 ring-white/25" />
                 <p className="text-xl font-bold">{callTitle}</p>
-                <p className="text-sm text-slate-300">{voiceCenterStatus}</p>
+                <div className="flex items-center gap-2 text-sm text-slate-300">
+                  {primaryPeerStatus && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                        primaryPeerStatus === 'online'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          primaryPeerStatus === 'online' ? 'bg-emerald-400' : 'bg-slate-400'
+                        }`}
+                      />
+                      {primaryPeerStatus === 'online' ? 'Online' : 'Offline'}
+                    </span>
+                  )}
+                  <span>{voiceCenterStatus}</span>
+                </div>
               </div>
             </div>
           )
@@ -1369,51 +1826,48 @@ export const CallOverlay: React.FC = () => {
             </div>
           </div>
         ) : (
-          /* Audio / Connecting Call Portrait Centerpiece */
+          /* Clean Audio / Connecting Call Portrait Centerpiece */
           <div className="relative w-full h-full flex flex-col items-center justify-center text-center px-6">
-            <div className="pointer-events-none absolute inset-0 overflow-hidden">
-              {callAvatar && (
-                <img
-                  src={callAvatar}
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover opacity-25 blur-3xl scale-125"
-                />
-              )}
-              <div className="absolute top-1/3 left-1/2 -translate-x-1/2 w-[500px] h-[500px] rounded-full bg-emerald-500/12 blur-[130px]" />
-              <div className="absolute inset-0 bg-gradient-to-b from-black/65 via-black/25 to-black/85" />
-            </div>
+            {renderUserCallBackdrop(callAvatar)}
 
             <div className="relative z-10 flex flex-col items-center max-w-md w-full space-y-5">
-              <div className="relative flex items-center justify-center">
-                {activeCall.status === 'ringing' && (
-                  <span
-                    className="absolute -inset-5 rounded-full border border-emerald-400/25 animate-ping motion-reduce:animate-none"
-                    style={{ animationDuration: '2.8s' }}
-                  />
-                )}
-                <div className="absolute -inset-6 rounded-full bg-emerald-500/15 blur-2xl" />
-                <div className="relative p-1.5 rounded-full bg-gradient-to-b from-white/25 to-white/10 shadow-2xl">
-                  {activeCall.isGroup ? (
-                    <div className="w-28 h-28 sm:w-36 sm:h-36 rounded-full bg-[#131F26] flex items-center justify-center ring-2 ring-white/15">
-                      <Users className="w-12 h-12 text-emerald-400" />
-                    </div>
-                  ) : (
-                    <Avatar
-                      src={callAvatar}
-                      name={callTitle}
-                      size="3xl"
-                      className="ring-2 ring-white/20"
-                    />
-                  )}
+              {activeCall.isGroup ? (
+                <div className="w-28 h-28 sm:w-36 sm:h-36 rounded-full bg-[#131F26] flex items-center justify-center shadow-2xl">
+                  <Users className="w-12 h-12 text-emerald-400" />
                 </div>
-              </div>
+              ) : (
+                <Avatar
+                  src={callAvatar}
+                  name={callTitle}
+                  size="3xl"
+                  status={primaryPeerStatus}
+                  className="shadow-2xl"
+                />
+              )}
 
               <div className="space-y-1.5">
                 <h3 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
                   {callTitle}
                 </h3>
-                <p className="text-sm text-slate-300 font-medium">{voiceCenterStatus}</p>
+                <div className="flex flex-wrap items-center justify-center gap-2 text-sm text-slate-300 font-medium">
+                  {primaryPeerStatus && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                        primaryPeerStatus === 'online'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          primaryPeerStatus === 'online' ? 'bg-emerald-400' : 'bg-slate-400'
+                        }`}
+                      />
+                      {primaryPeerStatus === 'online' ? 'Online' : 'Offline'}
+                    </span>
+                  )}
+                  <span>{voiceCenterStatus}</span>
+                </div>
 
                 {activeCall.status === 'ringing' &&
                   activeCall.callerId === myUid &&
@@ -1512,8 +1966,8 @@ export const CallOverlay: React.FC = () => {
                 }
               : undefined
           }
-          className={`fixed z-20 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#131F26] border border-white/25 shadow-[0_14px_40px_rgba(0,0,0,0.65)] touch-none select-none group ${
-            pipCoords ? '' : 'right-3.5 sm:right-5 bottom-36 sm:bottom-40'
+          className={`fixed z-30 w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-[#131F26] border border-white/25 shadow-[0_14px_40px_rgba(0,0,0,0.65)] touch-none select-none group ${
+            pipCoords ? '' : 'right-3.5 sm:right-5 bottom-24 sm:bottom-28'
           } ${isDraggingPip ? 'cursor-grabbing scale-[1.03]' : 'cursor-grab transition-transform duration-150'}`}
           title="Drag anywhere · Tap to switch view"
         >
@@ -1628,7 +2082,7 @@ export const CallOverlay: React.FC = () => {
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
-            onClick={() => setIsMinimized(true)}
+            onClick={enterMinimizedMode}
             className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md flex items-center justify-center cursor-pointer shrink-0 transition-colors"
             title="Minimize call"
             aria-label="Minimize call"
@@ -1643,8 +2097,10 @@ export const CallOverlay: React.FC = () => {
             <p className="text-xs font-mono tabular-nums text-emerald-300/95 truncate flex items-center gap-1.5">
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  activeCall.status === 'active'
+                  activeCall.status === 'active' || primaryPeerStatus === 'online'
                     ? 'bg-emerald-400'
+                    : primaryPeerStatus === 'offline'
+                    ? 'bg-slate-400'
                     : 'bg-amber-400 animate-pulse'
                 }`}
               />
@@ -1798,22 +2254,46 @@ export const CallOverlay: React.FC = () => {
         </div>
       )}
 
+      {/* Hidden File Inputs for Custom Call Background (Photo or Silent Video Clip) */}
+      <input
+        ref={bgPhotoInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          void handleUploadCustomBackground(f);
+        }}
+      />
+      <input
+        ref={bgVideoInputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          void handleUploadCustomBackground(f);
+        }}
+      />
+
       {/* ============================================================ */}
-      {/* FLOATING 1-TAP REACTIONS + MORE DRAWER + BOTTOM CONTROL DOCK */}
+      {/* 2-CLICK AUTO-CLOSING EMOJIS + BACKGROUND PICKER + CONTROL DOCK */}
       {/* ============================================================ */}
       <div
         className={`fixed bottom-0 inset-x-0 z-20 px-3 sm:px-4 pb-5 pt-4 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex flex-col items-center gap-2 transition-opacity duration-200 ${
           hudHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
       >
-        {/* Expandable Funny & Lovely Emoji Grid */}
-        {(showMoreTray || showSoundboard || showFiltersPanel) && (
+        {(showMoreTray || showSoundboard || showFiltersPanel || showBackgroundPanel) && (
           <div className="w-full max-w-md space-y-2">
+            {/* Click 1 opens, Click 2 picks & auto-closes */}
             {showSoundboard && (
               <div className="p-2.5 rounded-2xl bg-[#1F2C34]/95 backdrop-blur-xl border border-white/15 shadow-2xl animate-in slide-in-from-bottom-2 space-y-2">
                 <div className="flex items-center justify-between px-1">
                   <span className="text-[11px] font-bold text-slate-300">
-                    Tap fast for combos & chimes
+                    Tap an emoji to send
                   </span>
                   <button
                     type="button"
@@ -1840,6 +2320,91 @@ export const CallOverlay: React.FC = () => {
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {showBackgroundPanel && (
+              <div className="p-3 rounded-2xl bg-[#1F2C34]/95 backdrop-blur-xl border border-white/15 shadow-2xl animate-in slide-in-from-bottom-2 space-y-2.5">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-xs font-semibold text-slate-200">
+                    Call Background
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowBackgroundPanel(false)}
+                    className="p-1 rounded-full text-slate-400 hover:text-white cursor-pointer"
+                    aria-label="Close background picker"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Preset Themes */}
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                  {CALL_BACKGROUND_PRESETS.map((preset) => {
+                    const isSelected =
+                      bgPref.mode !== 'custom' && bgPref.presetId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => callBackgroundService.setPresetBackground(myUid, preset.id)}
+                        className={`flex flex-col items-center gap-1 shrink-0 cursor-pointer group`}
+                      >
+                        <div
+                          className={`w-11 h-11 rounded-xl ${preset.previewClass} border-2 transition-all flex items-center justify-center ${
+                            isSelected ? 'border-emerald-400 scale-105' : 'border-white/15'
+                          }`}
+                        >
+                          {isSelected && <Check className="w-4 h-4 text-emerald-300" />}
+                        </div>
+                        <span className="text-[10px] text-slate-300">{preset.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Upload Photo or Muted Video Clip (without voice) */}
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-white/10">
+                  <button
+                    type="button"
+                    disabled={bgUploading}
+                    onClick={() => bgPhotoInputRef.current?.click()}
+                    className="py-2 px-2.5 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-emerald-300" />
+                    <span>Photo</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bgUploading}
+                    onClick={() => bgVideoInputRef.current?.click()}
+                    className="py-2 px-2.5 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    title="Silent looping video clip (without voice)"
+                  >
+                    <Film className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>Video Clip (Silent)</span>
+                  </button>
+                </div>
+
+                {bgPref.mode === 'custom' && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl bg-white/8 text-[11px] text-slate-300">
+                    <span className="truncate">
+                      {bgPref.customMediaType === 'video' ? 'Silent video: ' : 'Photo: '}
+                      {bgPref.customFileName || 'Custom'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void callBackgroundService.resetBackground(myUid);
+                        showSuccess('Reset to default call background');
+                      }}
+                      className="text-rose-300 hover:text-rose-200 font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Reset
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1917,17 +2482,19 @@ export const CallOverlay: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      setShowSoundboard((v) => !v);
+                      setShowBackgroundPanel((v) => !v);
+                      setShowSoundboard(false);
                       setShowFiltersPanel(false);
+                      setShowMoreTray(false);
                     }}
                     className={`py-2.5 px-2 rounded-2xl text-xs font-semibold flex flex-col items-center gap-1.5 cursor-pointer transition-colors ${
-                      showSoundboard
-                        ? 'bg-pink-500 text-white'
+                      bgPref.mode !== 'default'
+                        ? 'bg-emerald-500 text-slate-950'
                         : 'bg-white/10 hover:bg-white/15 text-slate-100'
                     }`}
                   >
-                    <SmilePlus className="w-4 h-4" />
-                    <span>Reactions</span>
+                    <ImageIcon className="w-4 h-4" />
+                    <span>Background</span>
                   </button>
 
                   <button
@@ -1935,6 +2502,7 @@ export const CallOverlay: React.FC = () => {
                     onClick={() => {
                       setShowFiltersPanel((v) => !v);
                       setShowSoundboard(false);
+                      setShowBackgroundPanel(false);
                     }}
                     className={`py-2.5 px-2 rounded-2xl text-xs font-semibold flex flex-col items-center gap-1.5 cursor-pointer transition-colors ${
                       showFiltersPanel || activeFilter !== 'normal'
@@ -2036,44 +2604,12 @@ export const CallOverlay: React.FC = () => {
           </div>
         )}
 
-        {/* Always-Ready Super-Fast 1-Tap Emoji Reaction Strip */}
-        <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1F2C34]/85 backdrop-blur-xl border border-white/12 shadow-lg max-w-full overflow-x-auto no-scrollbar">
-          {QUICK_REACTIONS.map((item) => (
-            <button
-              key={item.emoji}
-              type="button"
-              onClick={() => triggerFastReaction(item.emoji, item.label)}
-              className="w-9 h-9 rounded-full hover:bg-white/15 active:scale-125 transition-transform flex items-center justify-center text-xl cursor-pointer shrink-0"
-              title={`Send ${item.label}`}
-              aria-label={`Send ${item.label} reaction`}
-            >
-              {item.emoji}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={() => {
-              setShowSoundboard((v) => !v);
-              setShowFiltersPanel(false);
-            }}
-            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-              showSoundboard
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-white/10 hover:bg-white/20 text-white'
-            }`}
-            title="More funny & lovely emojis"
-            aria-label="More reactions"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
-        </div>
-
         {/* Minimal WhatsApp-Inspired Floating Control Pill */}
-        <div className="inline-flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 rounded-full bg-[#1F2C34]/90 backdrop-blur-2xl border border-white/12 shadow-2xl max-w-full">
+        <div className="inline-flex items-center gap-1.5 sm:gap-2.5 px-2.5 sm:px-4 py-2.5 rounded-full bg-[#1F2C34]/90 backdrop-blur-2xl border border-white/12 shadow-2xl max-w-full">
           <button
             type="button"
             onClick={toggleSpeakerMute}
-            className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+            className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
               !isSpeakerMuted
                 ? 'bg-white text-slate-950 shadow-md'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -2095,7 +2631,7 @@ export const CallOverlay: React.FC = () => {
           <button
             type="button"
             onClick={toggleVideo}
-            className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+            className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
               isVideoOff
                 ? 'bg-white text-slate-950 shadow-md'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -2109,7 +2645,7 @@ export const CallOverlay: React.FC = () => {
           <button
             type="button"
             onClick={flipCamera}
-            className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+            className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
               facingMode === 'environment'
                 ? 'bg-emerald-500 text-slate-950'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -2123,7 +2659,7 @@ export const CallOverlay: React.FC = () => {
           <button
             type="button"
             onClick={toggleMute}
-            className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+            className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
               isMuted
                 ? 'bg-white text-slate-950 shadow-md'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -2132,6 +2668,26 @@ export const CallOverlay: React.FC = () => {
             aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
           >
             {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+          </button>
+
+          {/* Click 1 opens emoji tray -> Click 2 sends & auto-closes */}
+          <button
+            type="button"
+            onClick={() => {
+              setShowSoundboard((v) => !v);
+              setShowFiltersPanel(false);
+              setShowBackgroundPanel(false);
+              setShowMoreTray(false);
+            }}
+            className={`w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+              showSoundboard
+                ? 'bg-emerald-500 text-slate-950 shadow-md'
+                : 'bg-white/10 hover:bg-white/20 text-white'
+            }`}
+            title="Emoji Reactions (2 clicks)"
+            aria-label="Open emoji reactions"
+          >
+            <SmilePlus className="w-5 h-5" />
           </button>
 
           {/* Direct 1-click Screen Share on tablet/desktop */}
@@ -2151,13 +2707,16 @@ export const CallOverlay: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setShowMoreTray((v) => !v)}
-            className={`relative w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
-              showMoreTray || showSoundboard || showFiltersPanel || captionsEnabled
+            onClick={() => {
+              setShowMoreTray((v) => !v);
+              setShowSoundboard(false);
+            }}
+            className={`relative w-10 h-10 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+              showMoreTray || showBackgroundPanel || showFiltersPanel || captionsEnabled
                 ? 'bg-emerald-500 text-slate-950'
                 : 'bg-white/10 hover:bg-white/20 text-white'
             }`}
-            title="More options (Screen Share, Filters, Captions, Reactions)"
+            title="More options (Background, Screen Share, Filters, Captions)"
             aria-label="More call options"
           >
             <MoreHorizontal className="w-5 h-5" />
@@ -2169,7 +2728,7 @@ export const CallOverlay: React.FC = () => {
           <button
             type="button"
             onClick={hangUp}
-            className="w-12 h-11 sm:w-14 sm:h-12 rounded-full bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-950/60 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+            className="w-11 h-10 sm:w-14 sm:h-12 rounded-full bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-950/60 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
             title="End Call"
             aria-label="End call"
           >
@@ -2219,19 +2778,24 @@ export const CallOverlay: React.FC = () => {
                     const isJoined =
                       isSelf || (activeCall.activeParticipantIds || []).includes(p.id);
                     const pAvatar = getAvatarUrl(p.id, p.avatar);
+                    const pPresence = getPeerPresence(p.id);
                     return (
                       <div
                         key={p.id}
                         className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-2xl bg-white/5 border border-white/10"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <Avatar src={pAvatar} name={p.name} size="md" />
+                          <Avatar src={pAvatar} name={p.name} size="md" status={pPresence} />
                           <div className="min-w-0">
                             <p className="text-sm font-semibold truncate">
                               {p.name} {isSelf ? '(You)' : ''}
                             </p>
                             <p className="text-xs text-slate-400">
-                              {isJoined ? 'Connected' : 'Ringing / Invited'}
+                              {isJoined
+                                ? 'Connected · Online'
+                                : pPresence === 'online'
+                                ? 'Online · Ringing'
+                                : 'Offline · Invited'}
                             </p>
                           </div>
                         </div>

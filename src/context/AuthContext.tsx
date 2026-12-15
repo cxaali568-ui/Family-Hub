@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { doc, setDoc } from 'firebase/firestore';
 import { User } from '../types';
 import { authService } from '../services/authService';
+import { auth, db } from '../lib/firebase';
 
 interface AuthContextType {
   user: User | null;
@@ -78,6 +80,76 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => unsubscribe();
   }, []);
+
+  // Lightweight live online/offline presence heartbeat via allowed /userDirectory fields
+  useEffect(() => {
+    if (!authReady || !user?.id) return;
+
+    const writePresence = (isOnline: boolean) => {
+      if (!auth.currentUser || auth.currentUser.uid !== user.id) return;
+      const displayName = (
+        user.name ||
+        user.fullName ||
+        user.email?.split('@')[0] ||
+        'User'
+      ).trim();
+      const timestampIso = isOnline
+        ? new Date().toISOString()
+        : new Date(Date.now() - 5 * 60 * 1000).toISOString();
+
+      setDoc(
+        doc(db, 'userDirectory', user.id),
+        {
+          id: user.id,
+          name: displayName,
+          nameLower: displayName.toLowerCase(),
+          avatar: user.avatar || user.profileImage || '',
+          updatedAt: timestampIso,
+        },
+        { merge: true }
+      ).catch(() => {});
+    };
+
+    const syncVisibilityPresence = () => {
+      const visible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const netOnline = typeof navigator === 'undefined' || navigator.onLine;
+      writePresence(visible && netOnline);
+    };
+
+    syncVisibilityPresence();
+
+    const interval = setInterval(() => {
+      const visible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const netOnline = typeof navigator === 'undefined' || navigator.onLine;
+      if (visible && netOnline) {
+        writePresence(true);
+      }
+    }, 35000);
+
+    const onHide = () => writePresence(false);
+    const onOffline = () => writePresence(false);
+    const onOnline = () => syncVisibilityPresence();
+    const onFocus = () => syncVisibilityPresence();
+
+    document.addEventListener('visibilitychange', syncVisibilityPresence);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pagehide', onHide);
+    window.addEventListener('beforeunload', onHide);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', syncVisibilityPresence);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pagehide', onHide);
+      window.removeEventListener('beforeunload', onHide);
+    };
+  }, [authReady, user?.id, user?.name, user?.fullName, user?.email, user?.avatar, user?.profileImage]);
 
   const login = async (email: string, password: string): Promise<User> => {
     setLoading(true);

@@ -282,14 +282,29 @@ class AuthService {
     try {
       const currentUser = auth.currentUser;
       if (currentUser) {
-        try {
-          await updateDoc(doc(db, 'users', currentUser.uid), {
+        const offlineIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+        const displayName = (
+          currentUser.displayName ||
+          currentUser.email?.split('@')[0] ||
+          'User'
+        ).trim();
+        await Promise.allSettled([
+          updateDoc(doc(db, 'users', currentUser.uid), {
             status: 'offline',
             updatedAt: new Date().toISOString(),
-          });
-        } catch {
-          // Ignore offline status update if network or rules fail
-        }
+          }),
+          setDoc(
+            doc(db, 'userDirectory', currentUser.uid),
+            {
+              id: currentUser.uid,
+              name: displayName,
+              nameLower: displayName.toLowerCase(),
+              avatar: currentUser.photoURL || '',
+              updatedAt: offlineIso,
+            },
+            { merge: true }
+          ),
+        ]);
       }
     } catch {
       // Non-fatal
